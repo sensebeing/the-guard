@@ -722,6 +722,18 @@ class ReviewSessionState:
     initial_head_sha: str = ""
     task_blueprint_anchors: dict[str, tuple[str, ...]] = field(default_factory=dict)
     session_contract_digest: str = ""
+    last_context_head_sha: str = ""
+    last_context_merge_base: str = ""
+
+    @property
+    def context_head_sha(self) -> str:
+        """Last commit whose prompt context was actually delivered to the reviewer."""
+        return self.last_context_head_sha or self.last_head_sha
+
+    @property
+    def context_merge_base(self) -> str:
+        """Merge base paired with ``context_head_sha``."""
+        return self.last_context_merge_base or self.merge_base
 
 
 def worktree_session_key(worktree_path: Path, branch: str) -> str:
@@ -913,6 +925,8 @@ def _read_review_session(path: Path) -> ReviewSessionState | None:
         initial_head_sha=str(raw.get("initial_head_sha") or raw.get("last_head_sha") or ""),
         task_blueprint_anchors=normalize_task_blueprint_anchors(raw.get("task_blueprint_anchors")),
         session_contract_digest=str(raw.get("session_contract_digest") or ""),
+        last_context_head_sha=str(raw.get("last_context_head_sha") or raw.get("last_head_sha") or ""),
+        last_context_merge_base=str(raw.get("last_context_merge_base") or raw.get("merge_base") or ""),
     )
 
 
@@ -964,6 +978,8 @@ def save_review_session(common_dir: Path, state: ReviewSessionState) -> Path:
         "provider": state.provider,
         "session_id": state.session_id,
         "last_head_sha": state.last_head_sha,
+        "last_context_head_sha": state.context_head_sha,
+        "last_context_merge_base": state.context_merge_base,
         "initial_head_sha": state.initial_head_sha,
         "task_blueprint_anchors": state.task_blueprint_anchors,
         "last_patch_digest": state.last_patch_digest,

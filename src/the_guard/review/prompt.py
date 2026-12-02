@@ -1064,7 +1064,12 @@ def _incremental_context_delta(
     receipt_contract_changed: bool,
 ) -> list[str]:
     budget = _DocumentBudget()
-    if receipt_contract_changed:
+    needs_module_context_delta = (
+        receipt_contract_changed
+        or session.context_merge_base != context.scope.merge_base
+        or session.context_head_sha != session.last_head_sha
+    )
+    if needs_module_context_delta:
         _render_module_context_delta(context, session, inc_scope, budget, config, policy)
 
     prior_head = session.last_head_sha
@@ -1133,7 +1138,7 @@ def _render_module_context_delta(
     current_policy: Policy,
 ) -> None:
     repo_root = context.repo_root
-    prior_head = session.last_head_sha
+    prior_head = session.context_head_sha
     head = context.scope.head_sha
     current_docs = {
         path: doc for path, doc in context.documents.items() if doc.boundary_modules
@@ -1141,7 +1146,9 @@ def _render_module_context_delta(
     try:
         previous_scope, prior_config = previous_review_scope(repo_root, session)
         prior_policy = load_policy(repo_root, revision=prior_head, config=prior_config)
-        prior_touched, _, _ = resolve_scope_modules(repo_root, previous_scope, prior_config)
+        prior_touched, _, _ = resolve_scope_modules(
+            repo_root, previous_scope, prior_config, revision=prior_head
+        )
         prior_modules = {module["path"]: module for module in prior_config.topology.get("modules", ())}
         common_modules = prior_touched & context.touched
         prior_paths = {

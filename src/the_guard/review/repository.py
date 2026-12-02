@@ -764,10 +764,10 @@ def collect_incremental_scope(
 def previous_review_scope(
     repo_root: Path, session: ReviewSessionState,
 ) -> tuple[ReviewScope, GuardConfig]:
-    revision = session.last_head_sha
+    revision = session.context_head_sha
     config = load_config(repo_root, revision=revision, allow_historical=True)
     scope = collect_review_scope(
-        repo_root, main_branch=session.merge_base, head_ref=revision, config=config,
+        repo_root, main_branch=session.context_merge_base, head_ref=revision, config=config,
     )
     return scope, config
 
@@ -1035,6 +1035,8 @@ def _carry_forward_receipt(
                 last_submodule_shas={
                     sub.path: sub.new_sha for sub in scope.submodule_changes
                 },
+                last_context_head_sha=session.context_head_sha,
+                last_context_merge_base=session.context_merge_base,
                 updated_at=datetime.now(UTC).isoformat(),
             ),
         )

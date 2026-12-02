@@ -62,7 +62,10 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   free-text neighbour `role` prose without shrinking prompts), and any branch-authored
   `.guard/config.json` delta (`branch_changed` modules and `branch_changed_rules` scoped-rule diffs)
   computed against the merge base. Concurrent upstream edits to untouched global blueprints (such as
-  `ARCHITECTURE.md`) or neighbour `role` prose preserve `GO` receipts across rebases. Unrelated upstream
+  `ARCHITECTURE.md`) or neighbour `role` prose preserve `GO` receipts across rebases; carry-forward
+  preserves the last prompt-context snapshot (`last_context_head_sha` / `last_context_merge_base`)
+  delivered to the reviewer so the next provider invocation still emits any deferred upstream
+  blueprint or neighbour-role deltas even when `contract_digest` is unchanged. Unrelated upstream
   module declarations and unrelated scoped rules stay outside the digest even when the branch
   itself edits `.guard/config.json`, and mechanical `.guard/config.json` rebases with semantically
   identical branch deltas carry forward `GO` receipts and resume incremental sessions without false

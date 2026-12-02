@@ -1171,18 +1171,21 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 self.assertEqual((second.mode, meta["full_review_reason"]), (mode, reason))
                 if module in {"services/a", "services/b", "downstream role"}:
                     self.assertEqual(second.session_id, first.session_id)
+                    prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                    target, relation, prior_role = {
+                        "services/a": ("services/a", "touched", "feature owner"),
+                        "services/b": ("services/b", "upstream", "dependency owner"),
+                        "downstream role": ("services/c", "downstream", "other owner"),
+                    }[module]
+                    self.assertIn("Declared module role changes", prompt)
+                    self.assertIn(f'- `{target}` ({relation}): "{prior_role}" -> "updated owner"', prompt)
                     receipt = load_valid_receipt(repo, second.patch_digest)
                     self.assertIsNotNone(receipt)
                     assert receipt is not None
                     if module == "services/a":
-                        prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
-                        self.assertIn("Declared module role changes", prompt)
-                        self.assertIn('- `services/a` (touched): "feature owner" -> "updated owner"', prompt)
                         self.assertNotEqual(receipt["contract_digest"], old_digest)
                     else:
                         self.assertEqual(receipt["contract_digest"], old_digest)
-                        full_prompt = build_review_prompt(repo, collect_review_scope(repo))
-                        self.assertIn('"updated owner"', full_prompt)
 
     def test_rebased_architecture_blueprint_change_resumes_and_replaces_receipt(self) -> None:
         for branch_delta in (False, True):
@@ -1219,31 +1222,22 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
 
                 (repo / "services/a/main.py").write_text("value = 3\n")
                 _git(repo, "commit", "-am", "round 2")
-                prior = load_review_session(repo)
-                assert prior is not None
-                round2_scope = collect_review_scope(repo)
-                round2_delta = collect_incremental_scope(repo, round2_scope, prior)
-                assert round2_delta is not None
                 second = run_architecture_review(repo, env=env)
                 meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
                 self.assertEqual((second.mode, meta["full_review_reason"]), ("incremental", ""))
                 self.assertEqual(second.session_id, first.session_id)
-                receipt = load_valid_receipt(repo, second.patch_digest)
-                self.assertIsNotNone(receipt)
-                assert receipt is not None
-                self.assertEqual(receipt["contract_digest"], old_digest)
-                self.assertEqual(receipt["head_sha"], second.head_sha)
-                # Full prompt and explicit contract-refresh incremental prompt keep ARCHITECTURE.md visibility unshrunk.
-                self.assertIn("updated architecture", build_review_prompt(repo, round2_scope))
-                refresh_prompt = build_incremental_review_prompt(
-                    repo, round2_scope, prior, round2_delta, receipt_contract_changed=True,
-                )
-                update = refresh_prompt.split("## Updated Module Scope & Boundary Context", 1)[1].split("\n## ", 1)[0]
+                prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                update = prompt.split("## Updated Module Scope & Boundary Context", 1)[1].split("\n## ", 1)[0]
                 self.assertIn("### Architecture blueprint diff outside the verified branch delta: `ARCHITECTURE.md`", update)
                 diff = update.split("```diff\n", 1)[1].split("\n```", 1)[0]
                 self.assertIn("-original architecture\n+updated architecture", diff)
                 self.assertIn("[truncated", diff)
                 self.assertLessEqual(len(diff), 8_000)
+                receipt = load_valid_receipt(repo, second.patch_digest)
+                self.assertIsNotNone(receipt)
+                assert receipt is not None
+                self.assertEqual(receipt["contract_digest"], old_digest)
+                self.assertEqual(receipt["head_sha"], second.head_sha)
 
     def test_branch_local_architecture_blueprint_edit_resumes_without_duplicating_diff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1316,41 +1310,39 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
                 _git(repo, "switch", "topic")
                 _git(repo, "rebase", "main")
-                prior = load_review_session(repo)
-                assert prior is not None
                 if scenario == "symlink_dedup_boundary":
                     self.assertIsNone(resolve_or_carry_forward_receipt(repo, collect_review_scope(repo)))
-                    second = run_architecture_review(repo, env=env)
-                    meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
-                    self.assertEqual((second.mode, meta["full_review_reason"]), ("incremental", ""))
-                    self.assertEqual(second.session_id, first.session_id)
-                    prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
-                    self.assertEqual(prompt.count("+shared boundary and arch revision"), 1)
-                    self.assertNotIn("### Architecture blueprint diff outside the verified branch delta", prompt)
-                    receipt = load_valid_receipt(repo, second.patch_digest)
-                    self.assertIsNotNone(receipt)
-                    assert receipt is not None
-                    self.assertNotEqual(receipt["contract_digest"], old_digest)
-                    continue
+                else:
+                    carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+                    self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
+                    carried_session = load_review_session(repo)
+                    assert carried_session is not None
+                    self.assertEqual(carried_session.context_head_sha, first.head_sha)
+                    (repo / "services/a/main.py").write_text("value = 3\n")
+                    _git(repo, "commit", "-am", "round 2 code delta after carry-forward")
 
-                rebased = collect_review_scope(repo)
-                self.assertIsNotNone(resolve_or_carry_forward_receipt(repo, rebased, persist=False))
-                prompt = build_incremental_review_prompt(
-                    repo, rebased, prior, None, receipt_contract_changed=True,
-                )
+                second = run_architecture_review(repo, env=env)
+                meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+                self.assertEqual((second.mode, meta["full_review_reason"]), ("incremental", ""))
+                self.assertEqual(second.session_id, first.session_id)
+                prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
                 if scenario == "symlink_edit":
                     self.assertIn("### Architecture blueprint diff outside the verified branch delta: `ARCHITECTURE.md`", prompt)
                     self.assertIn("-original symlinked arch\n+revised symlinked arch", prompt)
+                elif scenario == "symlink_dedup_boundary":
+                    self.assertEqual(prompt.count("+shared boundary and arch revision"), 1)
+                    self.assertNotIn("### Architecture blueprint diff outside the verified branch delta", prompt)
                 elif scenario == "upstream_delete":
                     self.assertIn("Removed architecture blueprint `ARCHITECTURE.md`", prompt)
                 else:
                     self.assertIn("## Architecture blueprint: ARCHITECTURE.md\nnew root architecture", prompt)
-                carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
-                self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
-                receipt = load_valid_receipt(repo, carried.patch_digest)
+                receipt = load_valid_receipt(repo, second.patch_digest)
                 self.assertIsNotNone(receipt)
                 assert receipt is not None
-                self.assertEqual(receipt["contract_digest"], old_digest)
+                if scenario == "symlink_dedup_boundary":
+                    self.assertNotEqual(receipt["contract_digest"], old_digest)
+                else:
+                    self.assertEqual(receipt["contract_digest"], old_digest)
 
     def test_architecture_blueprint_distinct_transitions_never_deduplicated_away(self) -> None:
         for scenario in (
@@ -1414,25 +1406,12 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     (repo / "docs/other-target.md").write_text("branch edited body C\n")
                     _git(repo, "commit", "-am", "edit retargeted file B to C on branch")
                 if scenario == "converging_architecture_blueprints":
-                    prior = load_review_session(repo)
-                    assert prior is not None
-                    rebased = collect_review_scope(repo)
-                    self.assertIsNotNone(resolve_or_carry_forward_receipt(repo, rebased, persist=False))
-                    prompt = build_incremental_review_prompt(
-                        repo, rebased, prior, None, receipt_contract_changed=True,
-                    )
-                    self.assertIn("### Architecture blueprint diff outside the verified branch delta: `ARCHITECTURE.md`", prompt)
-                    self.assertIn("-independent root architecture\n+converged architecture", prompt)
-                    self.assertIn("### Architecture blueprint diff outside the verified branch delta: `docs/architecture.md`", prompt)
-                    self.assertIn("-secondary architecture\n+converged architecture", prompt)
                     carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
                     self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
-                    receipt = load_valid_receipt(repo, carried.patch_digest)
-                    self.assertIsNotNone(receipt)
-                    assert receipt is not None
-                    self.assertEqual(receipt["contract_digest"], old_digest)
-                    continue
-                self.assertIsNone(resolve_or_carry_forward_receipt(repo, collect_review_scope(repo)))
+                    (repo / "services/a/main.py").write_text("value = 3\n")
+                    _git(repo, "commit", "-am", "round 2 code delta after carry-forward")
+                else:
+                    self.assertIsNone(resolve_or_carry_forward_receipt(repo, collect_review_scope(repo)))
 
                 second = run_architecture_review(repo, env=env)
                 meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
@@ -1444,6 +1423,11 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     self.assertIn("-a original boundary\n+revised module boundary", prompt)
                     self.assertIn("### Architecture blueprint diff outside the verified branch delta: `ARCHITECTURE.md`", prompt)
                     self.assertIn("-independent root architecture\n+revised module boundary", prompt)
+                elif scenario == "converging_architecture_blueprints":
+                    self.assertIn("### Architecture blueprint diff outside the verified branch delta: `ARCHITECTURE.md`", prompt)
+                    self.assertIn("-independent root architecture\n+converged architecture", prompt)
+                    self.assertIn("### Architecture blueprint diff outside the verified branch delta: `docs/architecture.md`", prompt)
+                    self.assertIn("-secondary architecture\n+converged architecture", prompt)
                 elif scenario == "retarget_both_onto_branch_edited_file":
                     self.assertIn("-a original boundary\n+branch edited body C", prompt)
                 else:
@@ -1452,7 +1436,10 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 receipt = load_valid_receipt(repo, second.patch_digest)
                 self.assertIsNotNone(receipt)
                 assert receipt is not None
-                self.assertNotEqual(receipt["contract_digest"], old_digest)
+                if scenario == "converging_architecture_blueprints":
+                    self.assertEqual(receipt["contract_digest"], old_digest)
+                else:
+                    self.assertNotEqual(receipt["contract_digest"], old_digest)
 
     def test_architecture_blueprint_and_role_delta_overflow_fail_closed_to_full(self) -> None:
         for kind in ("architecture_blueprint", "module_role"):
@@ -1460,20 +1447,17 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 repo, env, _ = self._start_module_review(Path(td))
                 _git(repo, "switch", "main")
                 if kind == "architecture_blueprint":
-                    (repo / "ARCHITECTURE.md").write_text("header v1\n\n\n\nfooter v1\n")
+                    (repo / "ARCHITECTURE.md").write_text("original architecture\n")
                     _git(repo, "add", "ARCHITECTURE.md")
                     _git(repo, "commit", "-m", "add root architecture blueprint")
                 _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
                 _git(repo, "switch", "topic")
                 _git(repo, "rebase", "main")
-                if kind == "architecture_blueprint":
-                    (repo / "ARCHITECTURE.md").write_text("header v1\n\n\n\nfooter branch\n")
-                    _git(repo, "commit", "-am", "branch updates architecture footer")
                 run_architecture_review(repo, env=env, force=True)
 
                 _git(repo, "switch", "main")
                 if kind == "architecture_blueprint":
-                    (repo / "ARCHITECTURE.md").write_text("header updated architecture blueprint details\n\n\n\nfooter v1\n")
+                    (repo / "ARCHITECTURE.md").write_text("updated architecture blueprint details\n")
                 else:
                     path = repo / ".guard/config.json"
                     config = json.loads(path.read_text())
@@ -1483,6 +1467,9 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
                 _git(repo, "switch", "topic")
                 _git(repo, "rebase", "main")
+                if kind == "architecture_blueprint":
+                    (repo / "services/a/main.py").write_text("value = 3\n")
+                    _git(repo, "commit", "-am", "round 2 code delta")
 
                 with mock.patch("the_guard.review.prompt.MAX_SNAPSHOT_DOCS_TOTAL_BYTES", 220):
                     second = run_architecture_review(repo, env=env)
@@ -2913,6 +2900,9 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
                     self.assertEqual((second.mode, meta["full_review_reason"]), ("incremental", ""))
                     self.assertEqual(second.session_id, first.session_id)
+                    prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                    self.assertIn("Declared module role changes", prompt)
+                    self.assertIn("`services/b` (upstream)", prompt)
                     continue
 
                 self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased))
@@ -3402,3 +3392,55 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     _git(repo, "rebase", "main")
                     inv_scope = collect_review_scope(repo)
                     self.assertIsNone(resolve_or_carry_forward_receipt(repo, inv_scope, persist=False))
+
+            # 4) Deferred prompt context delivery: both with and without an intervening carry-forward,
+            # the next provider invocation emits changed ARCHITECTURE.md and neighbour role context,
+            # and a subsequent round on the same merge base does not re-emit already-delivered context.
+            for with_carry_forward in (False, True):
+                with self.subTest(with_carry_forward=with_carry_forward), tempfile.TemporaryDirectory() as td2:
+                    repo2, env2, _ = self._start_module_review(Path(td2), with_downstream=True)
+                    _git(repo2, "switch", "main")
+                    (repo2 / "ARCHITECTURE.md").write_text("# Index\n- core\n", encoding="utf-8")
+                    _git(repo2, "add", "ARCHITECTURE.md")
+                    _git(repo2, "commit", "-m", "add architecture index")
+                    _git(repo2, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo2, "switch", "topic")
+                    _git(repo2, "rebase", "main")
+                    round1 = run_architecture_review(repo2, env=env2, force=True)
+
+                    _git(repo2, "switch", "main")
+                    (repo2 / "ARCHITECTURE.md").write_text("# Index\n- core\n- payments\n", encoding="utf-8")
+                    cfg2_path = repo2 / ".guard/config.json"
+                    cfg2 = json.loads(cfg2_path.read_text())
+                    next(m for m in cfg2["topology"]["modules"] if m["path"] == "services/b")["role"] = "upstream v2 role"
+                    cfg2_path.write_text(json.dumps(cfg2))
+                    _git(repo2, "commit", "-am", "upstream blueprint and neighbour role update")
+                    _git(repo2, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo2, "switch", "topic")
+                    _git(repo2, "rebase", "main")
+
+                    if with_carry_forward:
+                        carried2 = run_architecture_review(repo2, env={**env2, "FAIL_IF_INVOKED": "1"})
+                        self.assertEqual((carried2.verdict, carried2.mode), ("GO", "carried-forward"))
+                        saved2 = load_review_session(repo2)
+                        assert saved2 is not None
+                        self.assertEqual(saved2.last_head_sha, carried2.head_sha)
+                        self.assertEqual(saved2.context_head_sha, round1.head_sha)
+                        self.assertEqual(saved2.context_merge_base, round1.merge_base)
+
+                    (repo2 / "services/a/main.py").write_text("value = 3\n")
+                    _git(repo2, "commit", "-am", "round 2 edit in services/a")
+                    round2 = run_architecture_review(repo2, env=env2)
+                    self.assertEqual((round2.verdict, round2.mode, round2.session_id), ("GO", "incremental", round1.session_id))
+                    round2_prompt = Path(round2.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                    self.assertIn("### Architecture blueprint diff outside the verified branch delta: `ARCHITECTURE.md`", round2_prompt)
+                    self.assertIn("+- payments", round2_prompt)
+                    self.assertIn("Declared module role changes", round2_prompt)
+                    self.assertIn('`services/b` (upstream): "dependency owner" -> "upstream v2 role"', round2_prompt)
+
+                    (repo2 / "services/a/main.py").write_text("value = 4\n")
+                    _git(repo2, "commit", "-am", "round 3 edit on same merge base")
+                    round3 = run_architecture_review(repo2, env=env2)
+                    self.assertEqual((round3.verdict, round3.mode, round3.session_id), ("GO", "incremental", round1.session_id))
+                    round3_prompt = Path(round3.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                    self.assertNotIn("## Updated Module Scope & Boundary Context", round3_prompt)
