@@ -10,7 +10,7 @@ from .config import DEFAULT_RULE_PREFIX as DEFAULT_RULE_PREFIX
 from .config import DEFAULT_SCHEMA as DEFAULT_SCHEMA
 from .config import GuardConfig, load_config
 
-from .git_helpers import read_repository_file
+from .git_helpers import read_repository_file, read_repository_files_batch
 
 RULE_FIELDS = frozenset({"id", "severity", "scope", "summary", "details", "checker"})
 ALLOWED_SEVERITIES = frozenset({"block"})
@@ -296,7 +296,7 @@ def _validate_rule_details(
 ) -> tuple[Rule, ...]:
     cfg = config or GuardConfig()
     repo_root = root.resolve()
-    enriched: list[Rule] = []
+    resolved_items: list[tuple[Rule, str]] = []
     for rule in rules:
         details_path = Path(rule.details)
         if details_path.is_absolute() or ".." in details_path.parts:
@@ -306,7 +306,7 @@ def _validate_rule_details(
 
         absolute_path = (
             (repo_root / details_path)
-            if revision
+            if revision is not None
             else (repo_root / details_path).resolve()
         )
         try:
@@ -315,8 +315,26 @@ def _validate_rule_details(
             raise PolicyError(
                 f"Rule {rule.id} details path must stay inside the repository"
             ) from exc
+        resolved_items.append((rule, rel_posix))
 
-        raw_detail = _read_policy_file(repo_root, rel_posix, revision=revision)
+    batched_details: dict[str, str] | None = None
+    if revision is not None:
+        try:
+            batched_details = read_repository_files_batch(
+                repo_root,
+                [rel_posix for _, rel_posix in resolved_items],
+                revision=revision,
+            )
+        except ValueError as exc:
+            raise PolicyError(str(exc)) from exc
+
+    enriched: list[Rule] = []
+    for rule, rel_posix in resolved_items:
+        raw_detail = (
+            batched_details[rel_posix]
+            if batched_details is not None
+            else _read_policy_file(repo_root, rel_posix, revision=None)
+        )
         frontmatter, body = _parse_frontmatter_and_body(raw_detail, label=rel_posix)
         detail_id = frontmatter.get("id")
         if detail_id != rule.id:
