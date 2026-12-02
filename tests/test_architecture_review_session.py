@@ -3444,3 +3444,48 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     self.assertEqual((round3.verdict, round3.mode, round3.session_id), ("GO", "incremental", round1.session_id))
                     round3_prompt = Path(round3.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
                     self.assertNotIn("## Updated Module Scope & Boundary Context", round3_prompt)
+
+            # 5) Carry-forward followed by a branch edit to a distant section of the SAME blueprint
+            # (both regular file and symlink target) still emits the deferred A->B upstream diff
+            # alongside the verified B->C branch diff.
+            for symlinked in (False, True):
+                with self.subTest(same_blueprint_after_carry_forward_symlinked=symlinked), tempfile.TemporaryDirectory() as td3:
+                    repo3, env3, _ = self._start_module_review(Path(td3))
+                    filler = "\n".join(f"section {i}" for i in range(25))
+                    initial_body = f"header v1\n{filler}\nfooter v1\n"
+                    upstream_body = f"header upstream change\n{filler}\nfooter v1\n"
+                    branch_body = f"header upstream change\n{filler}\nfooter branch edit\n"
+                    _git(repo3, "switch", "main")
+                    if symlinked:
+                        target_file = repo3 / "docs/arch-source.md"
+                        target_file.write_text(initial_body, encoding="utf-8")
+                        (repo3 / "ARCHITECTURE.md").symlink_to("docs/arch-source.md")
+                        _git(repo3, "add", "docs/arch-source.md", "ARCHITECTURE.md")
+                    else:
+                        target_file = repo3 / "ARCHITECTURE.md"
+                        target_file.write_text(initial_body, encoding="utf-8")
+                        _git(repo3, "add", "ARCHITECTURE.md")
+                    _git(repo3, "commit", "-m", "add architecture blueprint")
+                    _git(repo3, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo3, "switch", "topic")
+                    _git(repo3, "rebase", "main")
+                    r1 = run_architecture_review(repo3, env=env3, force=True)
+
+                    _git(repo3, "switch", "main")
+                    target_file.write_text(upstream_body, encoding="utf-8")
+                    _git(repo3, "commit", "-am", "upstream header change in blueprint")
+                    _git(repo3, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo3, "switch", "topic")
+                    _git(repo3, "rebase", "main")
+                    carried3 = run_architecture_review(repo3, env={**env3, "FAIL_IF_INVOKED": "1"})
+                    self.assertEqual((carried3.verdict, carried3.mode), ("GO", "carried-forward"))
+
+                    target_file.write_text(branch_body, encoding="utf-8")
+                    _git(repo3, "commit", "-am", "branch edits distant footer of same blueprint")
+                    r2 = run_architecture_review(repo3, env=env3)
+                    self.assertEqual((r2.verdict, r2.mode, r2.session_id), ("GO", "incremental", r1.session_id))
+                    r2_prompt = Path(r2.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                    self.assertIn("### Architecture blueprint diff outside the verified branch delta: `ARCHITECTURE.md`", r2_prompt)
+                    self.assertIn("-header v1\n+header upstream change", r2_prompt)
+                    self.assertIn("-footer v1\n+footer branch edit", r2_prompt)
+                    self.assertNotIn("Changed architecture blueprint `ARCHITECTURE.md`. See the verified incremental scope.", r2_prompt)
