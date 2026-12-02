@@ -30,8 +30,6 @@ from .contract import (
     SubmoduleChange,
 )
 from .documents import (
-    architecture_document_paths,
-    boundary_document_paths,
     changed_document_paths,
     changed_task_blueprints,
     contract_document_paths,
@@ -53,6 +51,7 @@ from .session import (
     compute_review_contract_digest,
     list_review_sessions,
     receipt_payload,
+    scoped_contract_document_paths,
 )
 from .session import (
     load_review_session as _load_session_record,
@@ -765,10 +764,10 @@ def collect_incremental_scope(
 def previous_review_scope(
     repo_root: Path, session: ReviewSessionState,
 ) -> tuple[ReviewScope, GuardConfig]:
-    revision = session.last_head_sha
+    revision = session.context_head_sha
     config = load_config(repo_root, revision=revision, allow_historical=True)
     scope = collect_review_scope(
-        repo_root, main_branch=session.merge_base, head_ref=revision, config=config,
+        repo_root, main_branch=session.context_merge_base, head_ref=revision, config=config,
     )
     return scope, config
 
@@ -776,15 +775,25 @@ def previous_review_scope(
 def contract_change_causes(
     repo_root: Path, scope: ReviewScope, prior_head: str, config: GuardConfig, policy: Policy,
 ) -> tuple[str, ...]:
-    touched, _, _ = resolve_scope_modules(repo_root, scope, config, revision=scope.head_sha)
-    declared_modules = {module["path"]: module for module in config.topology.get("modules", ())}
+    modes: dict[str, str] = {}
+    touched, _, _ = resolve_scope_modules(
+        repo_root, scope, config, revision=scope.head_sha, snapshot_modes=modes
+    )
     applicable = applicable_policy_rules(
         policy, scope, config, touched, repo_root=repo_root, revision=scope.head_sha,
     )
-    candidates = architecture_document_paths(config) | {rule.details for rule in applicable}
-    candidates.add(".guard/config.json")
-    for module in touched:
-        candidates.update(boundary_document_paths(declared_modules.get(module, {"path": module})))
+    candidates = (
+        scoped_contract_document_paths(
+            config,
+            scope,
+            touched,
+            repo_root=repo_root,
+            revision=scope.head_sha,
+            snapshot_modes=modes,
+        )
+        | {rule.details for rule in applicable}
+        | {".guard/config.json"}
+    )
     paths = resolved_document_paths(repo_root, scope.head_sha, candidates)
     changed = _git(
         repo_root, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
@@ -1026,6 +1035,8 @@ def _carry_forward_receipt(
                 last_submodule_shas={
                     sub.path: sub.new_sha for sub in scope.submodule_changes
                 },
+                last_context_head_sha=session.context_head_sha,
+                last_context_merge_base=session.context_merge_base,
                 updated_at=datetime.now(UTC).isoformat(),
             ),
         )

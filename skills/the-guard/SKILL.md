@@ -19,14 +19,20 @@ Updater state and reviewer discovery default to `~/.config/the-guard`. The updat
 legacy metadata on first default-path use and retains one rotated 512 KiB log backup.
 Background checks skip Git and hashing for 30 seconds after scheduling. The six-hour interval
 applies when the global installation is current, including when delegation serves a stale project venv.
-Review Contract `v2` sends the verified delta, prior findings and changed boundary, policy rule
-detail, or blueprint context when resuming. Branch-authored `.guard/config.json` edits are sliced
+Review Contract `v3` sends the verified delta, prior findings and changed boundary, policy rule
+detail, or blueprint context when resuming. Scoped receipt digests (`scoped_contract_document_paths`)
+always cover the root manifest and touched modules' boundary documents, while global architecture
+blueprints (such as `ARCHITECTURE.md`) enter the receipt digest only when modified by the branch;
+one-hop neighbour declarations retain structural fields (`path`, `layer`, `dependencies`, `retired`)
+while excluding free-text neighbour `role` prose from receipt digests (without shrinking reviewer
+prompts), so concurrent upstream `ARCHITECTURE.md` or neighbour `role` prose updates carry forward
+`GO` receipts across rebases. Branch-authored `.guard/config.json` edits are sliced
 by merge-base delta so unrelated upstream module or scoped-rule edits do not trigger
 `contract_changed` resets, and mechanical `.guard/config.json` rebases with semantically identical
 branch deltas carry forward `GO` receipts directly. Optional `review.rule_scope_globs` plus
 fail-closed built-in `frontend` and `skill` matchers exclude out-of-scope policy rules from
 digests and full prompts. A same-patch rebase with updated touched-module boundary documents,
-`boundary_docs` declarations, touched/neighbour `role` prose, or strictly upstream applicable
+`boundary_docs` declarations, touched module `role` prose, or strictly upstream applicable
 policy rule details can resume with the inspectable delta (failing closed to a full review on
 >8,000-char rule diffs, budget overflow, or branch-authored rule edits) and requires a fresh
 receipt. Incremental prompts enforce high-signal blocking, anti-escalation, and prior-`GO`
@@ -58,7 +64,9 @@ homes clear `tmp/` while retaining sessions.
    `guard check --file <path>` for focused feedback. Use the repository's actual base when it
    differs from `origin/main`. Fix policy and topology regressions before requesting review.
 3. **Commit and review.** Commit the intended changes on the topic branch, then run
-   `guard review` for an independent pre-merge architecture review of committed snapshots.
+   `guard review` (optionally `--base <ref>` / `--main-branch <ref>`) for an independent pre-merge
+   architecture review of committed snapshots. All `guard review` subcommands (`run`, `check-push`,
+   `probe`, `publish-github`) accept `--base` as an alias for `--main-branch`.
    A clean static check or successful `guard probe` is not an independent review receipt.
 4. **Resolve or rebut.** Fix blocking findings at the architectural root cause across the affected
    pattern, preserving real safety boundaries. Commit fixes and rerun plain `guard review`; the prior
@@ -68,10 +76,14 @@ homes clear `tmp/` while retaining sessions.
    evidence with `guard review --note "<file:line and owner contract evidence>"` instead of changing
    correct code merely to appease a reviewer. A rebuttal requests reassessment; it does not bypass
    review.
-5. **Verify integration readiness.** After a `GO` result, run `guard check-push` before integrating
-   into `main`. If the committed patch changes, obtain matching review evidence again. A local
-   receipt establishes review readiness, not permission to merge, push, or publish; follow the
-   user's authorization and repository integration process.
+5. **Verify integration readiness.** After a `GO` result, run `guard check-push` (or
+   `guard check-push --json` / `guard review check-push --base <ref> --json` for structured
+   `status`/`provider`/`digest`/`detail` output) before integrating into `main`. If the committed
+   patch changes, obtain matching review evidence again. A local receipt establishes review
+   readiness, not permission to merge, push, or publish; follow the user's authorization and
+   repository integration process. When upgrading `the-guard` itself across a contract or CLI release,
+   run `guard self-update` and synchronize downstream pinned `the-guard` revisions (such as
+   `tools/alter-ci/pyproject.toml`, `Dockerfile`, and `uv.lock`) to prevent runtime version drift.
 
 ## Continuous boundary governance
 

@@ -1064,7 +1064,12 @@ def _incremental_context_delta(
     receipt_contract_changed: bool,
 ) -> list[str]:
     budget = _DocumentBudget()
-    if receipt_contract_changed:
+    needs_module_context_delta = (
+        receipt_contract_changed
+        or session.context_merge_base != context.scope.merge_base
+        or session.context_head_sha != session.last_head_sha
+    )
+    if needs_module_context_delta:
         _render_module_context_delta(context, session, inc_scope, budget, config, policy)
 
     prior_head = session.last_head_sha
@@ -1133,7 +1138,7 @@ def _render_module_context_delta(
     current_policy: Policy,
 ) -> None:
     repo_root = context.repo_root
-    prior_head = session.last_head_sha
+    prior_head = session.context_head_sha
     head = context.scope.head_sha
     current_docs = {
         path: doc for path, doc in context.documents.items() if doc.boundary_modules
@@ -1141,7 +1146,9 @@ def _render_module_context_delta(
     try:
         previous_scope, prior_config = previous_review_scope(repo_root, session)
         prior_policy = load_policy(repo_root, revision=prior_head, config=prior_config)
-        prior_touched, _, _ = resolve_scope_modules(repo_root, previous_scope, prior_config)
+        prior_touched, _, _ = resolve_scope_modules(
+            repo_root, previous_scope, prior_config, revision=prior_head
+        )
         prior_modules = {module["path"]: module for module in prior_config.topology.get("modules", ())}
         common_modules = prior_touched & context.touched
         prior_paths = {
@@ -1287,6 +1294,22 @@ def _render_module_context_delta(
             rendered_transitions.add((doc.source_path, None, doc.body))
 
     reviewed_paths = set(inc_scope.reviewable_files) if inc_scope is not None else set()
+    verified_base = inc_scope.base_head_sha if inc_scope is not None else None
+    if verified_base is None or verified_base == prior_head:
+        verified_base_bodies = prior_bodies
+    else:
+        verified_sources = {
+            (current_docs[p].source_path if p in current_docs else p) for p in changed_docs
+        } | {
+            (context.documents[p].source_path if p in context.documents else p)
+            for p in changed_blueprints
+        }
+        try:
+            verified_base_bodies = _snapshot_document_bodies(
+                repo_root, verified_sources & reviewed_paths, verified_base
+            )
+        except (OSError, RuntimeError, ValueError, CalledProcessError) as exc:
+            raise _PriorModuleContextUnavailable(str(exc)) from exc
 
     def scope_pointer(kind: str, path: str, source: str) -> str:
         message = "See the verified incremental scope."
@@ -1294,18 +1317,30 @@ def _render_module_context_delta(
             message += f" Read its resolved snapshot with `git show {shlex.quote(f'{head}:{source}')}`."
         return f"Changed {kind} `{path}`. {message}"
 
-    def in_verified_scope(path: str, source: str, prior_body: str | None) -> bool:
-        return (path == source and path in reviewed_paths) or (source in reviewed_paths and prior_bodies.get(source) == prior_body)
+    def in_verified_scope(source: str, prior_body: str | None) -> bool:
+        return source in reviewed_paths and verified_base_bodies.get(source) == prior_body
+
+    def deferred_diff(
+        path: str, source: str, prior_body: str | None, current_body: str | None
+    ) -> str:
+        if (
+            verified_base is not None
+            and verified_base != prior_head
+            and source in reviewed_paths
+            and (base_body := verified_base_bodies.get(source)) is not None
+        ):
+            return _resolved_document_diff(path, prior_head, prior_body, verified_base, base_body)
+        return _resolved_document_diff(path, prior_head, prior_body, head, current_body)
 
     for path in changed_docs:
         doc = current_docs.get(path)
         source = doc.source_path if doc else path
         prior_body, current_body = prior_bodies.get(path), current_bodies.get(path)
         rendered_transitions.add((source, prior_body, current_body))
-        if in_verified_scope(path, source, prior_body):
+        if in_verified_scope(source, prior_body):
             budget.append(scope_pointer("boundary document", path, source))
         else:
-            diff = _resolved_document_diff(path, prior_head, prior_body, head, current_body)
+            diff = deferred_diff(path, source, prior_body, current_body)
             budget.append(f"### Boundary diff outside the verified branch delta: `{path}`\n{_bounded_document_diff(diff)}")
     if changed_blueprints:
         for path in changed_blueprints:
@@ -1323,10 +1358,10 @@ def _render_module_context_delta(
                     budget.document(f"## Architecture blueprint: {path}", source, current_body, head, MAX_SECONDARY_DOC_BYTES)
             elif prior_body is not None and current_body is None:
                 budget.append(f"Removed architecture blueprint `{path}` (no longer present at HEAD).")
-            elif in_verified_scope(path, source, prior_body):
+            elif in_verified_scope(source, prior_body):
                 budget.append(scope_pointer("architecture blueprint", path, source))
             else:
-                diff = _resolved_document_diff(path, prior_head, prior_body, head, current_body)
+                diff = deferred_diff(path, source, prior_body, current_body)
                 budget.append(f"### Architecture blueprint diff outside the verified branch delta: `{path}`\n{_bounded_document_diff(diff)}")
         if budget.omitted != omitted_before:
             raise _PriorModuleContextUnavailable("Architecture blueprint changes exceed the document budget")

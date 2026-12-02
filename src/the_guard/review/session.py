@@ -32,7 +32,7 @@ from .contract import (
     ReviewScope,
 )
 from .documents import (
-    architecture_document_paths,
+    architecture_blueprint_paths,
     boundary_document_paths,
     contract_document_paths,
     existing_document_paths,
@@ -391,6 +391,7 @@ def session_config_invalidated(
             downstream,
             include_touched_boundary_docs=False,
             include_module_roles=False,
+            include_neighbour_roles=False,
         )
         curr_upstream_projection = _scoped_config_payload(
             curr_base_config,
@@ -399,11 +400,56 @@ def session_config_invalidated(
             downstream,
             include_touched_boundary_docs=False,
             include_module_roles=False,
+            include_neighbour_roles=False,
         )
         if prior_upstream_projection != curr_upstream_projection:
             return True
 
     return False
+
+
+def scoped_contract_document_paths(
+    config: GuardConfig,
+    scope: ReviewScope,
+    touched: Collection[str],
+    *,
+    repo_root: Path | None = None,
+    revision: str | None = None,
+    snapshot_modes: dict[str, str] | None = None,
+) -> set[str]:
+    """Return document paths participating in the scoped review contract.
+
+    Always includes the root manifest and touched modules' boundary documents.
+    Global architecture blueprints (such as ``ARCHITECTURE.md``) are included
+    only when modified by ``scope.changed_files`` (or via their symlink target
+    when snapshot context is supplied), so concurrent upstream updates to global
+    index docs do not invalidate receipts for unrelated branches.
+    """
+    declared_modules = {m["path"]: m for m in config.topology.get("modules", ())}
+    paths: set[str] = {config.manifest_file}
+    for module in touched:
+        paths.update(
+            boundary_document_paths(declared_modules.get(module, {"path": module}))
+        )
+    changed = set(scope.changed_files)
+    blueprint_paths = architecture_blueprint_paths(config)
+    eff_rev = revision or scope.head_sha
+    modes = snapshot_modes
+    if repo_root is not None and modes is None:
+        modes = {}
+        existing_document_paths(repo_root, blueprint_paths, eff_rev, snapshot_modes=modes)
+    for path in blueprint_paths:
+        if path in changed:
+            paths.add(path)
+            continue
+        if repo_root is not None and modes is not None and modes.get(path) == "120000":
+            aliases = {path}
+            read_document(
+                repo_root, path, eff_rev, loaded_paths=aliases, snapshot_modes=modes
+            )
+            if aliases & changed:
+                paths.add(path)
+    return paths
 
 
 def _scoped_config_payload(
@@ -414,6 +460,7 @@ def _scoped_config_payload(
     *,
     include_touched_boundary_docs: bool = True,
     include_module_roles: bool = True,
+    include_neighbour_roles: bool = True,
     branch_delta: BranchConfigDelta | None = None,
 ) -> dict[str, Any]:
     """Keep the reviewed module contract while dropping unrelated module declarations."""
@@ -444,7 +491,7 @@ def _scoped_config_payload(
             "dependencies": list(declared.get("dependencies", [])),
             "retired": declared.get("retired", False),
         }
-        if include_module_roles:
+        if include_module_roles and include_neighbour_roles:
             projection["role"] = declared.get("role")
         return projection
 
@@ -489,12 +536,14 @@ def _scoped_contract_payload(
     touched, upstream, downstream = resolve_scope_modules(
         repo_root, scope, config, revision=eff_rev, snapshot_modes=modes
     )
-    declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
-    paths = architecture_document_paths(config)
-    for module in touched:
-        paths.update(
-            boundary_document_paths(declared_modules.get(module, {"path": module}))
-        )
+    paths = scoped_contract_document_paths(
+        config,
+        scope,
+        touched,
+        repo_root=repo_root,
+        revision=eff_rev,
+        snapshot_modes=modes,
+    )
     documents = _snapshot_document_bodies(
         repo_root, paths, eff_rev, snapshot_modes=modes
     )
@@ -512,7 +561,12 @@ def _scoped_contract_payload(
     return (
         documents,
         _scoped_config_payload(
-            config, touched, upstream, downstream, branch_delta=branch_delta
+            config,
+            touched,
+            upstream,
+            downstream,
+            include_neighbour_roles=False,
+            branch_delta=branch_delta,
         ),
         touched,
     )
@@ -668,6 +722,18 @@ class ReviewSessionState:
     initial_head_sha: str = ""
     task_blueprint_anchors: dict[str, tuple[str, ...]] = field(default_factory=dict)
     session_contract_digest: str = ""
+    last_context_head_sha: str = ""
+    last_context_merge_base: str = ""
+
+    @property
+    def context_head_sha(self) -> str:
+        """Last commit whose prompt context was actually delivered to the reviewer."""
+        return self.last_context_head_sha or self.last_head_sha
+
+    @property
+    def context_merge_base(self) -> str:
+        """Merge base paired with ``context_head_sha``."""
+        return self.last_context_merge_base or self.merge_base
 
 
 def worktree_session_key(worktree_path: Path, branch: str) -> str:
@@ -859,6 +925,8 @@ def _read_review_session(path: Path) -> ReviewSessionState | None:
         initial_head_sha=str(raw.get("initial_head_sha") or raw.get("last_head_sha") or ""),
         task_blueprint_anchors=normalize_task_blueprint_anchors(raw.get("task_blueprint_anchors")),
         session_contract_digest=str(raw.get("session_contract_digest") or ""),
+        last_context_head_sha=str(raw.get("last_context_head_sha") or raw.get("last_head_sha") or ""),
+        last_context_merge_base=str(raw.get("last_context_merge_base") or raw.get("merge_base") or ""),
     )
 
 
@@ -910,6 +978,8 @@ def save_review_session(common_dir: Path, state: ReviewSessionState) -> Path:
         "provider": state.provider,
         "session_id": state.session_id,
         "last_head_sha": state.last_head_sha,
+        "last_context_head_sha": state.context_head_sha,
+        "last_context_merge_base": state.context_merge_base,
         "initial_head_sha": state.initial_head_sha,
         "task_blueprint_anchors": state.task_blueprint_anchors,
         "last_patch_digest": state.last_patch_digest,

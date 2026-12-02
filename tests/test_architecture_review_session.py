@@ -1158,8 +1158,11 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
                 _git(repo, "switch", "topic")
                 _git(repo, "rebase", "main")
-                if module in {"services/a", "services/b", "downstream role"}:
-                    self.assertIsNone(resolve_or_carry_forward_receipt(repo, collect_review_scope(repo)))
+                rebased_scope = collect_review_scope(repo)
+                if module == "services/a":
+                    self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased_scope))
+                elif module in {"services/b", "downstream role"}:
+                    self.assertIsNotNone(resolve_or_carry_forward_receipt(repo, rebased_scope, persist=False))
                 (repo / "services/a/main.py").write_text("value = 3\n")
                 _git(repo, "commit", "-am", "round 2")
 
@@ -1179,7 +1182,10 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     receipt = load_valid_receipt(repo, second.patch_digest)
                     self.assertIsNotNone(receipt)
                     assert receipt is not None
-                    self.assertNotEqual(receipt["contract_digest"], old_digest)
+                    if module == "services/a":
+                        self.assertNotEqual(receipt["contract_digest"], old_digest)
+                    else:
+                        self.assertEqual(receipt["contract_digest"], old_digest)
 
     def test_rebased_architecture_blueprint_change_resumes_and_replaces_receipt(self) -> None:
         for branch_delta in (False, True):
@@ -1203,11 +1209,19 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 _git(repo, "rebase", "main")
                 rebased = collect_review_scope(repo)
                 self.assertEqual(rebased.patch_digest, first.patch_digest)
-                self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased))
-                if branch_delta:
-                    (repo / "services/a/main.py").write_text("value = 3\n")
-                    _git(repo, "commit", "-am", "round 2")
+                self.assertIsNotNone(resolve_or_carry_forward_receipt(repo, rebased, persist=False))
+                if not branch_delta:
+                    carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+                    self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
+                    receipt = load_valid_receipt(repo, carried.patch_digest)
+                    self.assertIsNotNone(receipt)
+                    assert receipt is not None
+                    self.assertEqual(receipt["contract_digest"], old_digest)
+                    self.assertEqual(receipt["head_sha"], carried.head_sha)
+                    continue
 
+                (repo / "services/a/main.py").write_text("value = 3\n")
+                _git(repo, "commit", "-am", "round 2")
                 second = run_architecture_review(repo, env=env)
                 meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
                 self.assertEqual((second.mode, meta["full_review_reason"]), ("incremental", ""))
@@ -1222,11 +1236,8 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 receipt = load_valid_receipt(repo, second.patch_digest)
                 self.assertIsNotNone(receipt)
                 assert receipt is not None
-                self.assertNotEqual(receipt["contract_digest"], old_digest)
+                self.assertEqual(receipt["contract_digest"], old_digest)
                 self.assertEqual(receipt["head_sha"], second.head_sha)
-                if not branch_delta:
-                    self.assertIn("Rebased branch patch unchanged", prompt)
-                    self.assertNotIn("## Verified incremental scope", prompt)
 
     def test_branch_local_architecture_blueprint_edit_resumes_without_duplicating_diff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1299,7 +1310,16 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
                 _git(repo, "switch", "topic")
                 _git(repo, "rebase", "main")
-                self.assertIsNone(resolve_or_carry_forward_receipt(repo, collect_review_scope(repo)))
+                if scenario == "symlink_dedup_boundary":
+                    self.assertIsNone(resolve_or_carry_forward_receipt(repo, collect_review_scope(repo)))
+                else:
+                    carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+                    self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
+                    carried_session = load_review_session(repo)
+                    assert carried_session is not None
+                    self.assertEqual(carried_session.context_head_sha, first.head_sha)
+                    (repo / "services/a/main.py").write_text("value = 3\n")
+                    _git(repo, "commit", "-am", "round 2 code delta after carry-forward")
 
                 second = run_architecture_review(repo, env=env)
                 meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
@@ -1319,7 +1339,10 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 receipt = load_valid_receipt(repo, second.patch_digest)
                 self.assertIsNotNone(receipt)
                 assert receipt is not None
-                self.assertNotEqual(receipt["contract_digest"], old_digest)
+                if scenario == "symlink_dedup_boundary":
+                    self.assertNotEqual(receipt["contract_digest"], old_digest)
+                else:
+                    self.assertEqual(receipt["contract_digest"], old_digest)
 
     def test_architecture_blueprint_distinct_transitions_never_deduplicated_away(self) -> None:
         for scenario in (
@@ -1382,7 +1405,13 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 elif scenario == "retarget_both_onto_branch_edited_file":
                     (repo / "docs/other-target.md").write_text("branch edited body C\n")
                     _git(repo, "commit", "-am", "edit retargeted file B to C on branch")
-                self.assertIsNone(resolve_or_carry_forward_receipt(repo, collect_review_scope(repo)))
+                if scenario == "converging_architecture_blueprints":
+                    carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+                    self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
+                    (repo / "services/a/main.py").write_text("value = 3\n")
+                    _git(repo, "commit", "-am", "round 2 code delta after carry-forward")
+                else:
+                    self.assertIsNone(resolve_or_carry_forward_receipt(repo, collect_review_scope(repo)))
 
                 second = run_architecture_review(repo, env=env)
                 meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
@@ -1407,7 +1436,10 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 receipt = load_valid_receipt(repo, second.patch_digest)
                 self.assertIsNotNone(receipt)
                 assert receipt is not None
-                self.assertNotEqual(receipt["contract_digest"], old_digest)
+                if scenario == "converging_architecture_blueprints":
+                    self.assertEqual(receipt["contract_digest"], old_digest)
+                else:
+                    self.assertNotEqual(receipt["contract_digest"], old_digest)
 
     def test_architecture_blueprint_and_role_delta_overflow_fail_closed_to_full(self) -> None:
         for kind in ("architecture_blueprint", "module_role"):
@@ -1435,6 +1467,9 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
                 _git(repo, "switch", "topic")
                 _git(repo, "rebase", "main")
+                if kind == "architecture_blueprint":
+                    (repo / "services/a/main.py").write_text("value = 3\n")
+                    _git(repo, "commit", "-am", "round 2 code delta")
 
                 with mock.patch("the_guard.review.prompt.MAX_SNAPSHOT_DOCS_TOTAL_BYTES", 220):
                     second = run_architecture_review(repo, env=env)
@@ -1622,13 +1657,19 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertEqual(downstream, {"services/c"})
             baseline = digest()
 
-            # Unrelated module declarations and one-hop boundary prose stay outside the contract.
+            # Unrelated module declarations, neighbour role prose, and one-hop boundary prose stay outside the contract.
             self.assertEqual(
                 baseline, digest(variant({"services/d": {"layer": "foundation"}}))
             )
             self.assertEqual(
                 baseline,
                 digest(variant({"services/d": {"dependencies": ["services/b"]}})),
+            )
+            self.assertEqual(
+                baseline, digest(variant({"services/b": {"role": "tighter owner"}}))
+            )
+            self.assertEqual(
+                baseline, digest(variant({"services/c": {"role": "downstream owner"}}))
             )
             (repo / "services/b/CLAUDE.md").write_text("b owner tightened\n")
             _git(repo, "commit", "-am", "upstream module prose")
@@ -1643,7 +1684,7 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             unrelated_doc = _git(repo, "rev-parse", "HEAD")
             self.assertEqual(baseline, digest(revision=unrelated_doc))
 
-            # Touched prose and one-hop structural contract changes invalidate.
+            # Touched prose/role and one-hop structural contract changes invalidate.
             (repo / "services/a/CLAUDE.md").write_text("a owner tightened\n")
             _git(repo, "commit", "-am", "touched module prose")
             touched_doc = _git(repo, "rev-parse", "HEAD")
@@ -1653,11 +1694,13 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             touched_explicit_doc = _git(repo, "rev-parse", "HEAD")
             self.assertNotEqual(baseline, digest(revision=touched_explicit_doc))
             self.assertNotEqual(
+                baseline, digest(variant({"services/a": {"role": "updated a owner"}}))
+            )
+            self.assertNotEqual(
                 baseline, digest(variant({"services/a": {"dependencies": []}}))
             )
             for upstream_change in (
                 {"layer": "workflow"},
-                {"role": "tighter owner"},
                 {"dependencies": ["services/d"]},
                 {"retired": True},
             ):
@@ -1667,7 +1710,6 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     )
             for downstream_change in (
                 {"layer": "surface"},
-                {"role": "downstream owner"},
                 {"dependencies": ["services/a", "services/d"]},
                 {"retired": True},
             ):
@@ -2848,6 +2890,21 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 self._rebase_topic_resolving_config(repo, merged_cfg)
 
                 rebased = collect_review_scope(repo)
+                if scenario == "neighbour_role_comma_shift":
+                    self.assertIsNotNone(resolve_or_carry_forward_receipt(repo, rebased, persist=False))
+                    carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+                    self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
+                    (repo / "services/x/main.py").write_text("value = 2\n")
+                    _git(repo, "commit", "-am", "follow-up code delta in services/x")
+                    second = run_architecture_review(repo, env=env)
+                    meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+                    self.assertEqual((second.mode, meta["full_review_reason"]), ("incremental", ""))
+                    self.assertEqual(second.session_id, first.session_id)
+                    prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                    self.assertIn("Declared module role changes", prompt)
+                    self.assertIn("`services/b` (upstream)", prompt)
+                    continue
+
                 self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased))
                 second = run_architecture_review(repo, env=env)
                 meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
@@ -2855,13 +2912,8 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 if expected_mode == "incremental":
                     self.assertEqual(second.session_id, first.session_id)
                     prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
-                    if scenario == "neighbour_role_comma_shift":
-                        self.assertIn("Declared module role changes", prompt)
-                        self.assertIn("`services/b` (upstream)", prompt)
-                        self.assertIn("Rebased branch patch unchanged", prompt)
-                    else:
-                        self.assertIn("docs/a-extra.md", prompt)
-                        self.assertIn("Extra boundary rule for a.", prompt)
+                    self.assertIn("docs/a-extra.md", prompt)
+                    self.assertIn("Extra boundary rule for a.", prompt)
 
     def test_branch_editing_unrelated_module_or_unowned_rule_fails_closed(self) -> None:
         for mode in ("same_base", "rebased"):
@@ -3218,3 +3270,222 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
         self.assertIn("guard.frontend", ids_for(("docs/r/f.md",)))
         # Editing manifest_file fails closed to all rules.
         self.assertEqual(ids_for(("AGENTS.md",)), tuple(r.id for r in rules))
+
+    def test_v3_scoped_contract_carry_forward_and_invalidation_invariants(self) -> None:
+        self.assertEqual(session.REVIEW_CONTRACT_VERSION, "v3")
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td), with_downstream=True)
+            _git(repo, "switch", "main")
+            (repo / "ARCHITECTURE.md").write_text("# Global Architecture Index\n", encoding="utf-8")
+            _git(repo, "add", "ARCHITECTURE.md")
+            _git(repo, "commit", "-m", "add global architecture index")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            first = run_architecture_review(repo, env=env, force=True)
+            old_receipt = load_valid_receipt(repo, first.patch_digest)
+            assert old_receipt is not None
+            self.assertEqual(old_receipt["review_contract_version"], "v3")
+            old_digest = old_receipt["contract_digest"]
+
+            # 1) Concurrent upstream edits to untouched ARCHITECTURE.md and neighbour role prose
+            # keep scoped_contract_document_paths, digest, and contract_change_causes aligned
+            # and carry forward the GO receipt across rebase.
+            _git(repo, "switch", "main")
+            (repo / "ARCHITECTURE.md").write_text("# Global Architecture Index\n- new unrelated service\n", encoding="utf-8")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text())
+            next(m for m in cfg["topology"]["modules"] if m["path"] == "services/b")["role"] = "refined upstream prose"
+            next(m for m in cfg["topology"]["modules"] if m["path"] == "services/c")["role"] = "refined downstream prose"
+            cfg_path.write_text(json.dumps(cfg))
+            _git(repo, "commit", "-am", "upstream architecture index and neighbour role prose")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            rebased = collect_review_scope(repo)
+            rebased_cfg = load_config(repo, revision=rebased.head_sha)
+            rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
+            scoped_docs = session.scoped_contract_document_paths(rebased_cfg, rebased, {"services/a"})
+            self.assertIn("AGENTS.md", scoped_docs)
+            self.assertIn("services/a/CLAUDE.md", scoped_docs)
+            self.assertNotIn("ARCHITECTURE.md", scoped_docs)
+            self.assertNotIn(
+                "ARCHITECTURE.md",
+                contract_change_causes(repo, rebased, first.head_sha, rebased_cfg, rebased_pol),
+            )
+            self.assertEqual(
+                compute_review_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                ),
+                old_digest,
+            )
+            carried = resolve_or_carry_forward_receipt(repo, rebased, persist=False)
+            self.assertIsNotNone(carried)
+
+            # 2) Branch-modified ARCHITECTURE.md enters scoped_contract_document_paths,
+            # invalidates the prior receipt, and is reported by contract_change_causes.
+            branch_head = _git(repo, "rev-parse", "HEAD")
+            (repo / "ARCHITECTURE.md").write_text("# Global Architecture Index\n- branch change\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "branch edits ARCHITECTURE.md")
+            branch_arch_scope = collect_review_scope(repo)
+            branch_arch_cfg = load_config(repo, revision=branch_arch_scope.head_sha)
+            branch_arch_pol = load_policy(repo, revision=branch_arch_scope.head_sha, config=branch_arch_cfg)
+            self.assertIn(
+                "ARCHITECTURE.md",
+                session.scoped_contract_document_paths(branch_arch_cfg, branch_arch_scope, {"services/a"}),
+            )
+            self.assertEqual(
+                contract_change_causes(repo, branch_arch_scope, rebased.head_sha, branch_arch_cfg, branch_arch_pol),
+                ("ARCHITECTURE.md",),
+            )
+            self.assertIn(
+                "ARCHITECTURE.md",
+                contract_change_causes(repo, branch_arch_scope, first.head_sha, branch_arch_cfg, branch_arch_pol),
+            )
+            self.assertNotEqual(
+                compute_review_contract_digest(
+                    branch_arch_pol, branch_arch_cfg, repo_root=repo,
+                    revision=branch_arch_scope.head_sha, scope=branch_arch_scope,
+                ),
+                old_digest,
+            )
+            self.assertIsNone(resolve_or_carry_forward_receipt(repo, branch_arch_scope))
+
+            # 3) Safety invariants: policy rule body, touched boundary/role, and neighbour structural changes
+            # must 100% invalidate the carried receipt.
+            _git(repo, "reset", "--hard", branch_head)
+            base_main = _git(repo, "rev-parse", "main")
+            for invariant in (
+                "rule_body",
+                "touched_boundary",
+                "touched_role",
+                "neighbour_layer",
+                "neighbour_dependencies",
+                "neighbour_retired",
+            ):
+                with self.subTest(invariant=invariant):
+                    _git(repo, "switch", "main")
+                    _git(repo, "reset", "--hard", base_main)
+                    if invariant == "rule_body":
+                        rule = repo / "docs/standards/rules/single-source-of-truth.md"
+                        rule.write_text(rule.read_text() + "\nStrict invariant.\n")
+                    elif invariant == "touched_boundary":
+                        (repo / "docs/a-owner.md").write_text("tightened a boundary\n")
+                    else:
+                        c = json.loads(cfg_path.read_text())
+                        if invariant == "touched_role":
+                            next(m for m in c["topology"]["modules"] if m["path"] == "services/a")["role"] = "new a role"
+                        elif invariant == "neighbour_layer":
+                            next(m for m in c["topology"]["modules"] if m["path"] == "services/b")["layer"] = "service"
+                        elif invariant == "neighbour_dependencies":
+                            next(m for m in c["topology"]["modules"] if m["path"] == "services/b")["dependencies"] = ["services/c"]
+                        elif invariant == "neighbour_retired":
+                            mod_c = next(m for m in c["topology"]["modules"] if m["path"] == "services/c")
+                            mod_c["dependencies"] = []
+                            mod_c["retired"] = True
+                        cfg_path.write_text(json.dumps(c))
+                    _git(repo, "commit", "-am", f"upstream {invariant}")
+                    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo, "switch", "topic")
+                    _git(repo, "reset", "--hard", branch_head)
+                    _git(repo, "rebase", "main")
+                    inv_scope = collect_review_scope(repo)
+                    self.assertIsNone(resolve_or_carry_forward_receipt(repo, inv_scope, persist=False))
+
+            # 4) Deferred prompt context delivery: both with and without an intervening carry-forward,
+            # the next provider invocation emits changed ARCHITECTURE.md and neighbour role context,
+            # and a subsequent round on the same merge base does not re-emit already-delivered context.
+            for with_carry_forward in (False, True):
+                with self.subTest(with_carry_forward=with_carry_forward), tempfile.TemporaryDirectory() as td2:
+                    repo2, env2, _ = self._start_module_review(Path(td2), with_downstream=True)
+                    _git(repo2, "switch", "main")
+                    (repo2 / "ARCHITECTURE.md").write_text("# Index\n- core\n", encoding="utf-8")
+                    _git(repo2, "add", "ARCHITECTURE.md")
+                    _git(repo2, "commit", "-m", "add architecture index")
+                    _git(repo2, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo2, "switch", "topic")
+                    _git(repo2, "rebase", "main")
+                    round1 = run_architecture_review(repo2, env=env2, force=True)
+
+                    _git(repo2, "switch", "main")
+                    (repo2 / "ARCHITECTURE.md").write_text("# Index\n- core\n- payments\n", encoding="utf-8")
+                    cfg2_path = repo2 / ".guard/config.json"
+                    cfg2 = json.loads(cfg2_path.read_text())
+                    next(m for m in cfg2["topology"]["modules"] if m["path"] == "services/b")["role"] = "upstream v2 role"
+                    cfg2_path.write_text(json.dumps(cfg2))
+                    _git(repo2, "commit", "-am", "upstream blueprint and neighbour role update")
+                    _git(repo2, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo2, "switch", "topic")
+                    _git(repo2, "rebase", "main")
+
+                    if with_carry_forward:
+                        carried2 = run_architecture_review(repo2, env={**env2, "FAIL_IF_INVOKED": "1"})
+                        self.assertEqual((carried2.verdict, carried2.mode), ("GO", "carried-forward"))
+                        saved2 = load_review_session(repo2)
+                        assert saved2 is not None
+                        self.assertEqual(saved2.last_head_sha, carried2.head_sha)
+                        self.assertEqual(saved2.context_head_sha, round1.head_sha)
+                        self.assertEqual(saved2.context_merge_base, round1.merge_base)
+
+                    (repo2 / "services/a/main.py").write_text("value = 3\n")
+                    _git(repo2, "commit", "-am", "round 2 edit in services/a")
+                    round2 = run_architecture_review(repo2, env=env2)
+                    self.assertEqual((round2.verdict, round2.mode, round2.session_id), ("GO", "incremental", round1.session_id))
+                    round2_prompt = Path(round2.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                    self.assertIn("### Architecture blueprint diff outside the verified branch delta: `ARCHITECTURE.md`", round2_prompt)
+                    self.assertIn("+- payments", round2_prompt)
+                    self.assertIn("Declared module role changes", round2_prompt)
+                    self.assertIn('`services/b` (upstream): "dependency owner" -> "upstream v2 role"', round2_prompt)
+
+                    (repo2 / "services/a/main.py").write_text("value = 4\n")
+                    _git(repo2, "commit", "-am", "round 3 edit on same merge base")
+                    round3 = run_architecture_review(repo2, env=env2)
+                    self.assertEqual((round3.verdict, round3.mode, round3.session_id), ("GO", "incremental", round1.session_id))
+                    round3_prompt = Path(round3.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                    self.assertNotIn("## Updated Module Scope & Boundary Context", round3_prompt)
+
+            # 5) Carry-forward followed by a branch edit to a distant section of the SAME blueprint
+            # (both regular file and symlink target) still emits the deferred A->B upstream diff
+            # alongside the verified B->C branch diff.
+            for symlinked in (False, True):
+                with self.subTest(same_blueprint_after_carry_forward_symlinked=symlinked), tempfile.TemporaryDirectory() as td3:
+                    repo3, env3, _ = self._start_module_review(Path(td3))
+                    filler = "\n".join(f"section {i}" for i in range(25))
+                    initial_body = f"header v1\n{filler}\nfooter v1\n"
+                    upstream_body = f"header upstream change\n{filler}\nfooter v1\n"
+                    branch_body = f"header upstream change\n{filler}\nfooter branch edit\n"
+                    _git(repo3, "switch", "main")
+                    if symlinked:
+                        target_file = repo3 / "docs/arch-source.md"
+                        target_file.write_text(initial_body, encoding="utf-8")
+                        (repo3 / "ARCHITECTURE.md").symlink_to("docs/arch-source.md")
+                        _git(repo3, "add", "docs/arch-source.md", "ARCHITECTURE.md")
+                    else:
+                        target_file = repo3 / "ARCHITECTURE.md"
+                        target_file.write_text(initial_body, encoding="utf-8")
+                        _git(repo3, "add", "ARCHITECTURE.md")
+                    _git(repo3, "commit", "-m", "add architecture blueprint")
+                    _git(repo3, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo3, "switch", "topic")
+                    _git(repo3, "rebase", "main")
+                    r1 = run_architecture_review(repo3, env=env3, force=True)
+
+                    _git(repo3, "switch", "main")
+                    target_file.write_text(upstream_body, encoding="utf-8")
+                    _git(repo3, "commit", "-am", "upstream header change in blueprint")
+                    _git(repo3, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo3, "switch", "topic")
+                    _git(repo3, "rebase", "main")
+                    carried3 = run_architecture_review(repo3, env={**env3, "FAIL_IF_INVOKED": "1"})
+                    self.assertEqual((carried3.verdict, carried3.mode), ("GO", "carried-forward"))
+
+                    target_file.write_text(branch_body, encoding="utf-8")
+                    _git(repo3, "commit", "-am", "branch edits distant footer of same blueprint")
+                    r2 = run_architecture_review(repo3, env=env3)
+                    self.assertEqual((r2.verdict, r2.mode, r2.session_id), ("GO", "incremental", r1.session_id))
+                    r2_prompt = Path(r2.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+                    self.assertIn("### Architecture blueprint diff outside the verified branch delta: `ARCHITECTURE.md`", r2_prompt)
+                    self.assertIn("-header v1\n+header upstream change", r2_prompt)
+                    self.assertIn("-footer v1\n+footer branch edit", r2_prompt)
+                    self.assertNotIn("Changed architecture blueprint `ARCHITECTURE.md`. See the verified incremental scope.", r2_prompt)

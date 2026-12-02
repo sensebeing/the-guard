@@ -132,19 +132,21 @@ def _session_contract_changed(
     if not receipt_contract_changed:
         return False
 
+    prior_head = prior_session.context_head_sha
+    prior_merge_base = prior_session.context_merge_base
     try:
         prior_scope, prior_config = previous_review_scope(repo_root, prior_session)
         prior_policy = load_policy(
-            repo_root, revision=prior_session.last_head_sha, config=prior_config
+            repo_root, revision=prior_head, config=prior_config
         )
         prior_base_config = load_config(
-            repo_root, revision=prior_session.merge_base, allow_historical=True
+            repo_root, revision=prior_merge_base, allow_historical=True
         )
         curr_base_config = load_config(
             repo_root, revision=scope.merge_base, allow_historical=True
         )
         prior_touched, prior_upstream, prior_downstream = resolve_scope_modules(
-            repo_root, prior_scope, prior_config, revision=prior_session.last_head_sha
+            repo_root, prior_scope, prior_config, revision=prior_head
         )
         touched, upstream, downstream = resolve_scope_modules(
             repo_root, scope, config, revision=scope.head_sha
@@ -153,7 +155,7 @@ def _session_contract_changed(
         # An unavailable historical contract cannot establish safe continuation.
         return True
 
-    same_merge_base = prior_session.merge_base == scope.merge_base
+    same_merge_base = prior_merge_base == scope.merge_base
     curr_applicable = {
         rule.id: rule
         for rule in applicable_policy_rules(
@@ -165,7 +167,7 @@ def _session_contract_changed(
         rule.id: rule
         for rule in applicable_policy_rules(
             prior_policy, prior_scope, prior_config, prior_touched,
-            repo_root=repo_root, revision=prior_session.last_head_sha,
+            repo_root=repo_root, revision=prior_head,
         )
     }
     changed_branch_files = set(scope.changed_files)
@@ -321,7 +323,7 @@ def run_architecture_review(
     if session_contract_changed and prior_session is not None:
         if not force:
             change_causes = contract_change_causes(
-                repo_root, scope, prior_session.last_head_sha, contract_config, policy,
+                repo_root, scope, prior_session.context_head_sha, contract_config, policy,
             )
             print("[arch-review] review contract changed: " + ", ".join(change_causes), file=sys.stderr)
         prior_session = None
@@ -400,7 +402,7 @@ def run_architecture_review(
         except _PriorModuleContextUnavailable:
             if not force and not change_causes:
                 change_causes = contract_change_causes(
-                    repo_root, scope, prior_session.last_head_sha, contract_config, policy,
+                    repo_root, scope, prior_session.context_head_sha, contract_config, policy,
                 )
             prior_session = None
             inc_scope = None
@@ -555,6 +557,8 @@ def run_architecture_review(
             initial_head_sha=initial_reviewed_sha or scope.head_sha,
             task_blueprint_anchors=snapshot_context.task_blueprint_anchors,
             session_contract_digest=current_session_contract_digest,
+            last_context_head_sha=scope.head_sha,
+            last_context_merge_base=scope.merge_base,
         ),
     )
     if result.verdict == "GO":
