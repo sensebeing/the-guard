@@ -25,6 +25,7 @@ GIT_REPO_ENV_VARS = (
     "GIT_SUPER_PREFIX",
 )
 _CAT_FILE_BATCH_SIZE = 2000
+_MAX_SYMLINK_HOPS = 40
 _SNAPSHOT_GIT = ("git", "-c", "core.fsmonitor=false")
 
 
@@ -371,19 +372,31 @@ class BaseFileReader:
             for path in absent:
                 self._entries[path] = BaseFileEntry("absent")
         oids = list(by_oid)
-        for start in range(0, len(oids), _CAT_FILE_BATCH_SIZE):
-            chunk = oids[start : start + _CAT_FILE_BATCH_SIZE]
-            contents = self._batch_contents(chunk)
-            for oid in chunk:
-                content = None if contents is None else contents[oid]
-                for path in by_oid[oid]:
-                    self._entries[path] = (
-                        BaseFileEntry("present", content=content)
-                        if content is not None
-                        else BaseFileEntry(
-                            "unavailable", detail=f"Cannot read base blob for {path}"
-                        )
+        contents = self.read_blobs(oids)
+        for oid in oids:
+            content = contents.get(oid)
+            for path in by_oid[oid]:
+                self._entries[path] = (
+                    BaseFileEntry("present", content=content)
+                    if content is not None
+                    else BaseFileEntry(
+                        "unavailable", detail=f"Cannot read base blob for {path}"
                     )
+                )
+
+    def read_blobs(self, oids: Iterable[str]) -> dict[str, str | None]:
+        """Read unique blob OIDs in bounded ``git cat-file --batch`` chunks."""
+        unique = list(dict.fromkeys(oids))
+        result: dict[str, str | None] = {}
+        for start in range(0, len(unique), _CAT_FILE_BATCH_SIZE):
+            chunk = unique[start : start + _CAT_FILE_BATCH_SIZE]
+            contents = self._batch_contents(chunk)
+            if contents is None:
+                for oid in chunk:
+                    result[oid] = None
+            else:
+                result.update(contents)
+        return result
 
     def _batch_contents(self, oids: list[str]) -> dict[str, str | None] | None:
         """Read exact blob bodies without splitting them on embedded newlines."""
@@ -637,6 +650,210 @@ def changed_files(
             if path
         }
     )
+
+
+def _validate_repo_rel_path(rel_path: str) -> None:
+    if Path(rel_path).is_absolute() or ".." in Path(rel_path).parts:
+        raise ValueError(f"Unsafe policy path: {rel_path}")
+
+
+def resolve_revision_symlinks(
+    repo_root: Path,
+    paths: Iterable[str],
+    *,
+    revision: str,
+    require_regular: bool = False,
+    allow_missing: bool = False,
+    tree_entries: dict[str, tuple[str, str]] | None = None,
+    snapshot_modes: dict[str, str] | None = None,
+    reader: BaseFileReader | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """Resolve committed paths and symlink chains in batched tree/blob queries.
+
+    Only ``120000`` symlink target blobs are read; regular file bodies are never read.
+    Returns a map from each resolved input path to its traversal chain ending at the
+    terminal regular file path.
+    """
+    unique_paths = list(dict.fromkeys(paths))
+    if not unique_paths:
+        return {}
+    for path in unique_paths:
+        _validate_repo_rel_path(path)
+
+    entries = tree_entries if tree_entries is not None else {}
+    missing_lookup = [path for path in unique_paths if path not in entries]
+    if missing_lookup:
+        fetched = tree_entries_map(repo_root, missing_lookup, revision)
+        entries.update(fetched)
+        if snapshot_modes is not None:
+            snapshot_modes.update(
+                {path: mode for path, (mode, _) in fetched.items() if mode != "040000"}
+            )
+
+    chains: dict[str, list[str]] = {}
+    active: dict[str, str] = {}
+    for start in unique_paths:
+        entry = entries.get(start)
+        if entry is None or entry[0] == "040000":
+            if allow_missing:
+                continue
+            if require_regular:
+                raise ValueError(
+                    f"Expected a regular file at revision {revision}: {start}"
+                )
+            raise ValueError(
+                f"Rule or policy file does not exist at revision {revision}: {start}"
+            )
+        mode = entry[0]
+        if require_regular and mode not in {"100644", "100755"}:
+            raise ValueError(
+                f"Expected a regular file at revision {revision}: {start}"
+            )
+        if mode == "120000":
+            chains[start] = [start]
+            active[start] = start
+        elif mode in {"100644", "100755"}:
+            chains[start] = [start]
+        else:
+            raise ValueError(
+                f"Expected a regular file at revision {revision}: {start}"
+            )
+
+    hops = 0
+    while active:
+        hops += 1
+        if hops > _MAX_SYMLINK_HOPS:
+            first_target = next(iter(active.values()))
+            raise ValueError(f"Cyclic policy symlink: {first_target}")
+        if reader is None:
+            reader = BaseFileReader(repo_root, revision, exact=True, strict_text=True)
+        symlink_oids = [entries[current][1] for current in dict.fromkeys(active.values())]
+        blob_texts = reader.read_blobs(symlink_oids)
+
+        next_active: dict[str, str] = {}
+        new_targets: set[str] = set()
+        for start, current in active.items():
+            oid = entries[current][1]
+            link = blob_texts.get(oid)
+            if link is None:
+                raise ValueError(
+                    f"Invalid UTF-8 or unreadable symlink {current} at revision {revision}"
+                )
+            if posixpath.isabs(link):
+                raise ValueError(f"Policy symlink escapes repository: {current}")
+            target = posixpath.normpath(
+                posixpath.join(posixpath.dirname(current), link)
+            )
+            _validate_repo_rel_path(target)
+            if target in chains[start]:
+                raise ValueError(f"Cyclic policy symlink: {target}")
+            chains[start].append(target)
+            next_active[start] = target
+            if target not in entries:
+                new_targets.add(target)
+
+        if new_targets:
+            fetched = tree_entries_map(repo_root, new_targets, revision)
+            entries.update(fetched)
+            if snapshot_modes is not None:
+                snapshot_modes.update(
+                    {path: mode for path, (mode, _) in fetched.items() if mode != "040000"}
+                )
+
+        still_active: dict[str, str] = {}
+        for start, target in next_active.items():
+            entry = entries.get(target)
+            if entry is None:
+                raise ValueError(
+                    f"Rule or policy file does not exist at revision {revision}: {target}"
+                )
+            mode = entry[0]
+            if mode == "120000":
+                still_active[start] = target
+            elif mode not in {"100644", "100755"}:
+                raise ValueError(
+                    f"Expected a regular file at revision {revision}: {target}"
+                )
+        active = still_active
+
+    return {start: tuple(chain) for start, chain in chains.items()}
+
+
+def read_repository_files_batch(
+    repo_root: Path,
+    paths: Iterable[str],
+    *,
+    revision: str | None,
+    require_regular: bool = False,
+    allow_missing: bool = False,
+    tree_entries: dict[str, tuple[str, str]] | None = None,
+    snapshot_modes: dict[str, str] | None = None,
+    loaded_paths_by_input: dict[str, tuple[str, ...]] | None = None,
+    reader: BaseFileReader | None = None,
+) -> dict[str, str]:
+    """Read multiple repository files with the same safety invariants as ``read_repository_file``."""
+    unique_paths = list(dict.fromkeys(paths))
+    if not unique_paths:
+        return {}
+
+    if revision is None:
+        root = repo_root.resolve()
+        result: dict[str, str] = {}
+        for path in unique_paths:
+            _validate_repo_rel_path(path)
+            if allow_missing:
+                try:
+                    target = repo_root / path
+                    resolved = target.resolve()
+                    if not resolved.is_relative_to(root):
+                        raise ValueError(f"Path escapes repository: {path}")
+                except (ValueError, RuntimeError) as exc:
+                    raise ValueError(str(exc)) from exc
+                if not target.is_file():
+                    continue
+            seen_paths: set[str] = set()
+            result[path] = read_repository_file(
+                repo_root,
+                path,
+                revision=None,
+                require_regular=require_regular,
+                loaded_paths=seen_paths,
+            )
+            if loaded_paths_by_input is not None:
+                loaded_paths_by_input[path] = tuple(sorted(seen_paths))
+        return result
+
+    entries = tree_entries if tree_entries is not None else {}
+    batch_reader = reader or BaseFileReader(
+        repo_root, revision, exact=True, strict_text=True
+    )
+    chains = resolve_revision_symlinks(
+        repo_root,
+        unique_paths,
+        revision=revision,
+        require_regular=require_regular,
+        allow_missing=allow_missing,
+        tree_entries=entries,
+        snapshot_modes=snapshot_modes,
+        reader=batch_reader,
+    )
+    if loaded_paths_by_input is not None:
+        loaded_paths_by_input.update(chains)
+    if not chains:
+        return {}
+
+    terminal_by_input = {start: chain[-1] for start, chain in chains.items()}
+    oids = [entries[target][1] for target in terminal_by_input.values()]
+    blob_texts = batch_reader.read_blobs(oids)
+    result = {}
+    for start, target in terminal_by_input.items():
+        text = blob_texts.get(entries[target][1])
+        if text is None:
+            raise ValueError(
+                f"Invalid UTF-8 in {target} at revision {revision}"
+            )
+        result[start] = text
+    return result
 
 
 def read_repository_file(

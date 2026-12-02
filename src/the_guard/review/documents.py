@@ -12,7 +12,13 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 
 from ..config import GuardConfig, repository_path
-from ..git_helpers import BaseFileReader, git_stdout, read_repository_file, tree_entries_map
+from ..git_helpers import (
+    BaseFileReader,
+    git_stdout,
+    read_repository_file,
+    resolve_revision_symlinks,
+    tree_entries_map,
+)
 from ..topology.imports import owner_module
 from .contract import CODE_EXTENSIONS, ReviewScope
 
@@ -80,17 +86,37 @@ def _boundary_alias_owners(
     declared_modules: Mapping[str, dict],
     changed_paths: set[str],
     modes: dict[str, str],
+    *,
+    tree_entries: dict[str, tuple[str, str]] | None = None,
 ) -> set[str]:
     """Bind modules whose boundary documents or symlink targets are reviewed paths."""
+    module_boundaries = {
+        module: boundary_document_paths(declaration)
+        for module, declaration in declared_modules.items()
+    }
+    symlink_paths = [
+        path
+        for boundary_paths in module_boundaries.values()
+        for path in boundary_paths
+        if modes.get(path) == "120000"
+    ]
+    chains = (
+        resolve_revision_symlinks(
+            repo_root,
+            symlink_paths,
+            revision=revision,
+            tree_entries=tree_entries,
+            snapshot_modes=modes,
+        )
+        if symlink_paths
+        else {}
+    )
     owners: set[str] = set()
-    for module, declaration in declared_modules.items():
-        boundary_paths = boundary_document_paths(declaration)
+    for module, boundary_paths in module_boundaries.items():
         aliases = set(boundary_paths)
         for path in boundary_paths:
-            if modes.get(path) == "120000":
-                read_document(
-                    repo_root, path, revision, loaded_paths=aliases, snapshot_modes=modes
-                )
+            if path in chains:
+                aliases.update(chains[path])
         if aliases & changed_paths:
             owners.add(module)
     return owners
@@ -121,10 +147,12 @@ def resolve_scope_modules(
     *,
     revision: str | None = None,
     snapshot_modes: dict[str, str] | None = None,
+    tree_entries: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[set[str], set[str], set[str]]:
     """Resolve reviewed files onto the touched module set and its one-hop neighbours.
 
-    `snapshot_modes` optionally collects the batched document inventory so callers reuse it.
+    `snapshot_modes` and `tree_entries` optionally collect the batched document inventory so
+    callers reuse both modes and blob OIDs without repeating `git ls-tree`.
     """
     rev = revision or scope.head_sha
     declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
@@ -136,9 +164,15 @@ def resolve_scope_modules(
         candidates.update(
             boundary_document_paths(declared_modules.get(module, {"path": module}))
         )
-    existing_document_paths(repo_root, candidates, rev, snapshot_modes=modes)
+    entries = _tree_entries(repo_root, candidates, rev)
+    if tree_entries is not None:
+        tree_entries.update(entries)
+        entries = tree_entries
+    modes.update({path: mode for path, (mode, _) in entries.items()})
     touched.update(
-        _boundary_alias_owners(repo_root, rev, declared_modules, changed_paths, modes)
+        _boundary_alias_owners(
+            repo_root, rev, declared_modules, changed_paths, modes, tree_entries=entries
+        )
     )
     upstream, downstream = resolve_module_neighbours(touched, declared_modules)
     return touched, upstream, downstream
@@ -181,15 +215,18 @@ def resolved_contract_paths(
 
 
 def resolved_document_paths(root: Path, revision: str, paths: Iterable[str]) -> set[str]:
-    paths = set(paths)
-    modes: dict[str, str] = {}
-    existing_document_paths(root, paths, revision, snapshot_modes=modes)
-    for path, mode in modes.items():
-        if mode == "120000":
-            read_document(
-                root, path, revision, loaded_paths=paths, snapshot_modes=modes
-            )
-    return paths
+    path_set = set(paths)
+    if not path_set:
+        return path_set
+    entries = _tree_entries(root, path_set, revision)
+    symlink_paths = [path for path, (mode, _) in entries.items() if mode == "120000"]
+    if symlink_paths:
+        chains = resolve_revision_symlinks(
+            root, symlink_paths, revision=revision, tree_entries=entries
+        )
+        for chain in chains.values():
+            path_set.update(chain)
+    return path_set
 
 
 def changed_document_paths(
@@ -200,19 +237,26 @@ def changed_document_paths(
     branch_changed_paths: Collection[str],
 ) -> set[str]:
     """Keep documents whose paths or resolved targets were changed by the branch."""
+    if not configured_paths:
+        return set()
     branch_changed = set(branch_changed_paths)
     selected: set[str] = set()
     for revision in dict.fromkeys((previous, target)):
-        modes: dict[str, str] = {}
-        existing_document_paths(
-            root, configured_paths, revision, snapshot_modes=modes
+        entries = _tree_entries(root, configured_paths, revision)
+        symlink_paths = [
+            path
+            for path in configured_paths
+            if entries.get(path, (None,))[0] == "120000"
+        ]
+        chains = (
+            resolve_revision_symlinks(
+                root, symlink_paths, revision=revision, tree_entries=entries
+            )
+            if symlink_paths
+            else {}
         )
         for path in configured_paths:
-            aliases = {path}
-            if modes.get(path) == "120000":
-                read_document(
-                    root, path, revision, loaded_paths=aliases, snapshot_modes=modes
-                )
+            aliases = set(chains.get(path, (path,)))
             if aliases & branch_changed:
                 selected.add(path)
     return selected

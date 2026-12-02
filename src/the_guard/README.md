@@ -20,9 +20,13 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   through `git_helpers`.
   `policy` validates manifest and rule documents.
 - `finding` defines the static diagnostic contract. `git_helpers` owns Git subprocess repository
-  isolation, batched tree and blob reads, safe snapshot reads, stable patch-ID streaming, and
-  changed-line diffs. Snapshot readers reuse their tree inventory across preload calls.
-  `policy` adapts reader failures into policy diagnostics, and `review/documents` uses the same reader.
+  isolation, batched tree and blob reads (`BaseFileReader` + `tree_entries_map`), batched snapshot
+  symlink resolution (`resolve_revision_symlinks`, resolving `120000` link targets without reading
+  regular-file bodies), batched safe snapshot reads (`read_repository_files_batch`), stable
+  patch-ID streaming, and changed-line diffs. Snapshot readers reuse their tree inventory across
+  preload calls. `policy`, `review/documents`, `review/session`, and `review/prompt` share those
+  batched primitives so contract validation, symlink alias resolution, and snapshot body reads stay
+  O(1) in Git subprocesses.
 - `topology/imports` owns Python/JS/TS import extraction and longest-prefix module resolution;
   `paths` owns production exclusions; `discovery` reports inventory; `configured` enforces declared
   dependencies and layer ceilings at touched import lines and enforces delete-only module retirements.
@@ -59,7 +63,8 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   `scope.changed_files` (shared via `scoped_contract_document_paths` between receipt hashing and
   `contract_change_causes`), touched module declarations (including `role` and `boundary_docs`),
   one-hop neighbour structural projections (`path`, `layer`, `dependencies`, `retired`, omitting
-  free-text neighbour `role` prose without shrinking prompts), and any branch-authored
+  free-text neighbour `role` prose from the receipt digest while full prompts still include
+  neighbour `role`), and any branch-authored
   `.guard/config.json` delta (`branch_changed` modules and `branch_changed_rules` scoped-rule diffs)
   computed against the merge base. Concurrent upstream edits to untouched global blueprints (such as
   `ARCHITECTURE.md`) or neighbour `role` prose preserve `GO` receipts across rebases; carry-forward
@@ -135,7 +140,12 @@ Discovery reports observed structure; it never grants ownership or changes decla
 Review reads committed snapshots. Only the local workflow writes receipts, logs and configuration.
 
 Full prompts read the committed root manifest prose, architecture blueprints and touched
-module boundaries. Root instructions, root `ARCHITECTURE.md` and touched module
+module boundaries. When `.guard/config.json` is not modified by the branch, `## Declared topology`
+projects module entries by scope and renders compact JSON: touched modules retain full declarations
+(including `role` and `boundary_docs`), one-hop upstream/downstream neighbours retain `path`,
+`layer`, `dependencies`, `retired`, and `role`, and unrelated modules keep structural fields
+(`path`, `layer`, `dependencies`, `retired`) with a note pointing to `.guard/config.json` and
+`ARCHITECTURE.md`; editing `.guard/config.json` retains the full configuration. Root instructions, root `ARCHITECTURE.md` and touched module
 `AGENTS.md` / `CLAUDE.md` have priority with a 60,000 UTF-8 byte per-file limit. Other reference
 documents have a 24,000 UTF-8 byte limit. The document section has a 180,000 UTF-8 byte budget.
 Oversized documents use a heading index with line numbers and a snapshot read command.

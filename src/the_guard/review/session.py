@@ -23,7 +23,11 @@ from ..auto_update import (
     load_auto_update_status,
 )
 from ..config import GuardConfig, load_config
-from ..git_helpers import git_stdout
+from ..git_helpers import (
+    git_stdout,
+    read_repository_files_batch,
+    resolve_revision_symlinks,
+)
 from ..policy import Policy, Rule
 from .contract import (
     PROMPT_SKILL_PATH_MARKERS,
@@ -32,6 +36,7 @@ from .contract import (
     ReviewScope,
 )
 from .documents import (
+    _tree_entries,
     architecture_blueprint_paths,
     boundary_document_paths,
     contract_document_paths,
@@ -76,19 +81,42 @@ def _snapshot_document_bodies(
     revision: str | None,
     *,
     snapshot_modes: dict[str, str] | None = None,
+    tree_entries: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, str]:
     documents: dict[str, str] = {}
-    if repo_root is None:
+    if repo_root is None or not paths:
         return documents
+    if revision is not None:
+        entries = tree_entries
+        if snapshot_modes is None and entries is None:
+            entries = _tree_entries(repo_root, paths, revision)
+            modes = {path: mode for path, (mode, _) in entries.items()}
+            existing = sorted(entries)
+        elif snapshot_modes is None:
+            assert entries is not None
+            modes = {path: mode for path, (mode, _) in entries.items()}
+            existing = sorted(path for path in paths if path in entries)
+        else:
+            modes = snapshot_modes
+            existing = sorted(path for path in paths if path in modes)
+        if not existing:
+            return documents
+        return read_repository_files_batch(
+            repo_root,
+            existing,
+            revision=revision,
+            tree_entries=entries,
+            snapshot_modes=modes,
+        )
     if snapshot_modes is None:
-        modes: dict[str, str] = {}
-        existing = existing_document_paths(
+        modes = {}
+        existing_set = existing_document_paths(
             repo_root, paths, revision, snapshot_modes=modes
         )
     else:
         modes = snapshot_modes
-        existing = {path for path in paths if path in modes}
-    for path in sorted(existing):
+        existing_set = {path for path in paths if path in modes}
+    for path in sorted(existing_set):
         body = read_document(repo_root, path, revision, snapshot_modes=modes)
         if body is not None:
             documents[path] = body
@@ -256,18 +284,25 @@ def applicable_policy_rules(
         return policy.rules
     changed = set(scope.changed_files)
     eff_rev = revision or scope.head_sha
-    if repo_root is not None:
-        modes: dict[str, str] = {}
+    if repo_root is not None and eff_rev:
         doc_paths = {config.manifest_file, *(rule.details for rule in policy.rules)}
-        existing_document_paths(repo_root, doc_paths, eff_rev, snapshot_modes=modes)
+        entries = _tree_entries(repo_root, doc_paths, eff_rev)
+        modes = {path: mode for path, (mode, _) in entries.items()}
+        symlink_paths = [path for path, mode in modes.items() if mode == "120000"]
+        chains = (
+            resolve_revision_symlinks(
+                repo_root,
+                symlink_paths,
+                revision=eff_rev,
+                tree_entries=entries,
+                snapshot_modes=modes,
+            )
+            if symlink_paths
+            else {}
+        )
 
         def _doc_aliases(path: str) -> set[str]:
-            aliases = {path}
-            if modes.get(path) == "120000":
-                read_document(
-                    repo_root, path, eff_rev, loaded_paths=aliases, snapshot_modes=modes
-                )
-            return aliases
+            return set(chains.get(path, (path,)))
     else:
         def _doc_aliases(path: str) -> set[str]:
             return {path}
@@ -416,6 +451,7 @@ def scoped_contract_document_paths(
     repo_root: Path | None = None,
     revision: str | None = None,
     snapshot_modes: dict[str, str] | None = None,
+    tree_entries: dict[str, tuple[str, str]] | None = None,
 ) -> set[str]:
     """Return document paths participating in the scoped review contract.
 
@@ -435,20 +471,37 @@ def scoped_contract_document_paths(
     blueprint_paths = architecture_blueprint_paths(config)
     eff_rev = revision or scope.head_sha
     modes = snapshot_modes
+    entries = tree_entries
     if repo_root is not None and modes is None:
-        modes = {}
-        existing_document_paths(repo_root, blueprint_paths, eff_rev, snapshot_modes=modes)
+        fetched = _tree_entries(repo_root, blueprint_paths, eff_rev)
+        if entries is not None:
+            entries.update(fetched)
+        else:
+            entries = fetched
+        modes = {path: mode for path, (mode, _) in fetched.items()}
+    symlink_blueprints = (
+        [
+            path
+            for path in blueprint_paths
+            if path not in changed and modes is not None and modes.get(path) == "120000"
+        ]
+        if repo_root is not None and eff_rev
+        else []
+    )
+    chains = (
+        resolve_revision_symlinks(
+            repo_root,
+            symlink_blueprints,
+            revision=eff_rev,
+            tree_entries=entries,
+            snapshot_modes=modes,
+        )
+        if symlink_blueprints and repo_root is not None
+        else {}
+    )
     for path in blueprint_paths:
-        if path in changed:
+        if path in changed or (path in chains and set(chains[path]) & changed):
             paths.add(path)
-            continue
-        if repo_root is not None and modes is not None and modes.get(path) == "120000":
-            aliases = {path}
-            read_document(
-                repo_root, path, eff_rev, loaded_paths=aliases, snapshot_modes=modes
-            )
-            if aliases & changed:
-                paths.add(path)
     return paths
 
 
@@ -533,8 +586,14 @@ def _scoped_contract_payload(
 ) -> tuple[dict[str, str], dict[str, Any], set[str]]:
     eff_rev = revision or scope.head_sha
     modes: dict[str, str] = {}
+    entries: dict[str, tuple[str, str]] = {}
     touched, upstream, downstream = resolve_scope_modules(
-        repo_root, scope, config, revision=eff_rev, snapshot_modes=modes
+        repo_root,
+        scope,
+        config,
+        revision=eff_rev,
+        snapshot_modes=modes,
+        tree_entries=entries,
     )
     paths = scoped_contract_document_paths(
         config,
@@ -543,9 +602,10 @@ def _scoped_contract_payload(
         repo_root=repo_root,
         revision=eff_rev,
         snapshot_modes=modes,
+        tree_entries=entries,
     )
     documents = _snapshot_document_bodies(
-        repo_root, paths, eff_rev, snapshot_modes=modes
+        repo_root, paths, eff_rev, snapshot_modes=modes, tree_entries=entries
     )
     branch_delta: BranchConfigDelta | None = None
     if ".guard/config.json" in scope.changed_files:

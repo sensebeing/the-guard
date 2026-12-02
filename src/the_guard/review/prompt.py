@@ -6,7 +6,7 @@ import difflib
 import json
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
@@ -14,6 +14,7 @@ from subprocess import CalledProcessError
 from typing import Any
 
 from ..config import GuardConfig, load_config
+from ..git_helpers import read_repository_files_batch
 from ..policy import Policy, Rule, load_policy
 from .contract import (
     DEFAULT_INCREMENTAL_DIFF_MAX_CHARS,
@@ -654,6 +655,53 @@ class _SnapshotDocument:
         budget.document(self.title, self.source_path, self.body, revision, self.max_bytes)
 
 
+_NEIGHBOUR_MODULE_KEYS = ("path", "layer", "dependencies", "retired", "role")
+_UNRELATED_MODULE_KEYS = ("path", "layer", "dependencies", "retired")
+
+
+def _project_topology_module(
+    declaration: Mapping[str, Any],
+    *,
+    touched: Collection[str],
+    neighbours: Collection[str],
+) -> dict[str, Any]:
+    path = declaration["path"]
+    if path in touched:
+        return dict(declaration)
+    allowed = _NEIGHBOUR_MODULE_KEYS if path in neighbours else _UNRELATED_MODULE_KEYS
+    return {key: declaration[key] for key in allowed if key in declaration}
+
+
+def _render_declared_topology(topology: Mapping[str, Any]) -> str:
+    """Render declared topology as valid, readable JSON with compact single-line entries."""
+    if not topology:
+        return "{}"
+    lines = ["{"]
+    items = list(topology.items())
+    for idx, (key, value) in enumerate(items):
+        comma = "," if idx < len(items) - 1 else ""
+        key_json = json.dumps(key, ensure_ascii=False)
+        if isinstance(value, list) and value and all(isinstance(elem, dict) for elem in value):
+            lines.append(f"  {key_json}: [")
+            for elem_idx, elem in enumerate(value):
+                elem_comma = "," if elem_idx < len(value) - 1 else ""
+                lines.append(f"    {json.dumps(elem, ensure_ascii=False)}{elem_comma}")
+            lines.append(f"  ]{comma}")
+        elif isinstance(value, dict) and value:
+            lines.append(f"  {key_json}: {{")
+            sub_items = list(value.items())
+            for sub_idx, (sub_key, sub_val) in enumerate(sub_items):
+                sub_comma = "," if sub_idx < len(sub_items) - 1 else ""
+                lines.append(
+                    f"    {json.dumps(sub_key, ensure_ascii=False)}: {json.dumps(sub_val, ensure_ascii=False)}{sub_comma}"
+                )
+            lines.append(f"  }}{comma}")
+        else:
+            lines.append(f"  {key_json}: {json.dumps(value, ensure_ascii=False)}{comma}")
+    lines.append("}")
+    return "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class _ReviewSnapshotContext:
     repo_root: Path
@@ -667,6 +715,7 @@ class _ReviewSnapshotContext:
     blueprints: TaskBlueprintSelection
     pinned_anchors: dict[str, tuple[str, ...]]
     task_blueprint_anchors: dict[str, tuple[str, ...]]
+    topology_projected: bool = False
 
     @cached_property
     def sections(self) -> list[str]:
@@ -682,9 +731,17 @@ class _ReviewSnapshotContext:
                     snapshot.baseline_sha, self.scope.head_sha,
                     *(revision for revision, _ in snapshot.reviewed_revisions),
                 }
+        topology_heading = "## Declared topology"
+        if self.topology_projected:
+            topology_heading += (
+                "\nNote: Touched modules include full declarations, one-hop neighbours include "
+                "`role`, and other modules keep compact structural fields (`path`, `layer`, "
+                "`dependencies`, `retired`); inspect `.guard/config.json` and `ARCHITECTURE.md` "
+                "at the target snapshot for complete module roles and boundary_docs."
+            )
         sections = [
-            f"Project: {self.project_title}", "## Declared topology",
-            json.dumps(self.topology, indent=2), *budget.render(),
+            f"Project: {self.project_title}", topology_heading,
+            _render_declared_topology(self.topology), *budget.render(),
         ]
         omitted = {}
         for path, revisions in sorted(self.task_blueprint_anchors.items()):
@@ -785,17 +842,25 @@ def _snapshot_context(
     config = config or load_config(repo_root, revision=scope.head_sha)
     declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
     modes: dict[str, str] = {}
-    touched, _, _ = resolve_scope_modules(
-        repo_root, scope, config, revision=scope.head_sha, snapshot_modes=modes
+    entries: dict[str, tuple[str, str]] = {}
+    touched, upstream, downstream = resolve_scope_modules(
+        repo_root,
+        scope,
+        config,
+        revision=scope.head_sha,
+        snapshot_modes=modes,
+        tree_entries=entries,
     )
     rendered_topology = dict(config.topology)
+    topology_projected = False
     if ".guard/config.json" not in scope.changed_files:
         rendered_topology.update(scoped_topology_rules(config.topology, touched))
+        neighbours = upstream | downstream
         rendered_topology["modules"] = [
-            {key: value for key, value in declaration.items() if key != "boundary_docs"}
-            if declaration["path"] not in touched else declaration
+            _project_topology_module(declaration, touched=touched, neighbours=neighbours)
             for declaration in declared_modules.values()
         ]
+        topology_projected = bool(declared_modules.keys() - touched)
 
     architecture_paths = architecture_document_paths(config)
     boundary_owners: dict[str, set[str]] = {}
@@ -811,18 +876,28 @@ def _snapshot_context(
     ordered_paths = sorted(paths, key=lambda path: (
         path not in primary_paths, path != config.manifest_file, path not in architecture_paths, path,
     ))
+    existing_ordered = [path for path in ordered_paths if path in modes]
+    doc_chains: dict[str, tuple[str, ...]] = {}
+    doc_bodies = read_repository_files_batch(
+        repo_root,
+        existing_ordered,
+        revision=scope.head_sha,
+        tree_entries=entries,
+        snapshot_modes=modes,
+        loaded_paths_by_input=doc_chains,
+    )
     documents: dict[str, _SnapshotDocument] = {}
     full_document_paths = []
     loaded_docs: set[str] = set()
     loaded_boundary_modules: set[str] = set()
     architecture_loaded = False
-    for path in ordered_paths:
-        aliases: set[str] = set()
-        body = read_document(
-            repo_root, path, scope.head_sha, loaded_paths=aliases, snapshot_modes=modes,
-        )
+    for path in existing_ordered:
+        body = doc_bodies.get(path)
         if body is None:
             continue
+        chain = doc_chains.get(path, (path,))
+        aliases = set(chain)
+        source_path = chain[-1]
         architecture_loaded |= path in config.topology.get("architecture_docs", ())
         owners = boundary_owners.get(path, set())
         loaded_boundary_modules.update(
@@ -846,7 +921,7 @@ def _snapshot_context(
         else:
             title = "Boundary reference"
         documents[path] = _SnapshotDocument(
-            path, _document_source_path(repo_root, path, scope.head_sha, aliases),
+            path, source_path,
             f"## {title}: {path}", body,
             MAX_PRIMARY_OWNER_DOC_BYTES if path in primary_paths else MAX_SECONDARY_DOC_BYTES,
             frozenset(owners),
@@ -899,6 +974,7 @@ def _snapshot_context(
         repo_root, scope, config.review.get("project_title", repo_root.name), rendered_topology,
         touched, unbound if unbound_guidance_needed else None, documents,
         tuple(full_document_paths), selection, pinned_anchors, anchors,
+        topology_projected=topology_projected,
     )
 
 

@@ -12,7 +12,13 @@ from unittest.mock import patch
 from architecture_review_support import ArchitectureReviewTestCase, _git
 from the_guard import git_helpers
 from the_guard.config import load_config
-from the_guard.review.documents import resolve_task_design_blueprints
+from the_guard.policy import load_policy
+from the_guard.review.contract import REVIEW_CONTRACT_VERSION
+from the_guard.review.documents import (
+    changed_document_paths,
+    resolve_task_design_blueprints,
+    resolved_document_paths,
+)
 from the_guard.review.prompt import (
     _DocumentBudget, _render_scope_manifest_section, build_incremental_review_prompt, build_review_prompt,
 )
@@ -25,7 +31,11 @@ from the_guard.review.repository import (
     load_review_session,
     load_valid_receipt,
 )
-from the_guard.review.session import ReviewSessionState
+from the_guard.review.session import (
+    ReviewSessionState,
+    _snapshot_document_bodies,
+    compute_review_contract_digest,
+)
 from the_guard.topology import check_contract_drift, run_topology_guard
 from the_guard.topology.imports import extract_imports
 
@@ -600,3 +610,326 @@ class LargeDiffTests(ArchitectureReviewTestCase):
         head = self.commit("invalid UTF-8")
         with self.assertRaises(ValueError):
             resolve_task_design_blueprints(self.repo, ["docs/plans/active.md"], head_sha=head, **kwargs)
+
+    def test_batched_repository_reads_match_single_file_safety_invariants(self):
+        self.write("docs/real.md", b"line1\r\nline2\r\n")
+        self.write("scripts/run.sh", b"#!/bin/sh\necho ok\n")
+        (self.repo / "scripts/run.sh").chmod(0o755)
+        (self.repo / "b").mkdir(parents=True, exist_ok=True)
+        (self.repo / "a").mkdir(parents=True, exist_ok=True)
+        (self.repo / "b/link2.md").symlink_to("../docs/real.md")
+        (self.repo / "a/link1.md").symlink_to("../b/link2.md")
+        (self.repo / "abs_escape.md").symlink_to("/tmp/outside-guard-file")
+        (self.repo / "sub").mkdir(parents=True, exist_ok=True)
+        (self.repo / "sub/rel_escape.md").symlink_to("../../outside.md")
+        (self.repo / "cycle.md").symlink_to("cycle.md")
+        (self.repo / "c1.md").symlink_to("c2.md")
+        (self.repo / "c2.md").symlink_to("c1.md")
+        (self.repo / "dangling.md").symlink_to("missing_target.md")
+        self.write("invalid.md", b"\xff\xfe")
+        head = self.commit("batch safety fixtures")
+
+        valid_paths = ["docs/real.md", "scripts/run.sh", "a/link1.md"]
+        for revision in (head, None):
+            with self.subTest(revision=revision):
+                chains = {}
+                batched = git_helpers.read_repository_files_batch(
+                    self.repo,
+                    valid_paths,
+                    revision=revision,
+                    loaded_paths_by_input=chains,
+                )
+                for path in valid_paths:
+                    single_loaded = set()
+                    single = git_helpers.read_repository_file(
+                        self.repo, path, revision=revision, loaded_paths=single_loaded
+                    )
+                    self.assertEqual(batched[path], single)
+                    if revision is not None:
+                        self.assertEqual(set(chains[path]), single_loaded)
+                if revision is not None:
+                    self.assertEqual(batched["a/link1.md"], "line1\r\nline2\r\n")
+                    self.assertEqual(
+                        chains["a/link1.md"], ("a/link1.md", "b/link2.md", "docs/real.md")
+                    )
+
+                # require_regular accepts regular/executable files and rejects symlinks.
+                regular_batch = git_helpers.read_repository_files_batch(
+                    self.repo,
+                    ["docs/real.md", "scripts/run.sh"],
+                    revision=revision,
+                    require_regular=True,
+                )
+                self.assertEqual(set(regular_batch), {"docs/real.md", "scripts/run.sh"})
+                with self.assertRaisesRegex(ValueError, "regular file"):
+                    git_helpers.read_repository_files_batch(
+                        self.repo, ["a/link1.md"], revision=revision, require_regular=True
+                    )
+
+                # Unsafe, escaping, cyclic, non-UTF-8 and missing paths are all rejected.
+                for bad_path in (
+                    "/tmp/outside",
+                    "../outside.md",
+                    "abs_escape.md",
+                    "sub/rel_escape.md",
+                    "cycle.md",
+                    "c1.md",
+                    "invalid.md",
+                    "missing.md",
+                ):
+                    with self.subTest(revision=revision, bad_path=bad_path):
+                        with self.assertRaises(ValueError):
+                            git_helpers.read_repository_files_batch(
+                                self.repo, [bad_path], revision=revision
+                            )
+
+        # Dangling symlinks fail closed at a revision even with allow_missing=True.
+        with self.assertRaises(ValueError):
+            git_helpers.resolve_revision_symlinks(
+                self.repo, ["dangling.md"], revision=head, allow_missing=True
+            )
+        # Non-existent initial paths are skipped when allow_missing=True.
+        self.assertEqual(
+            git_helpers.resolve_revision_symlinks(
+                self.repo, ["absent.md", "a/link1.md"], revision=head, allow_missing=True
+            ),
+            {"a/link1.md": ("a/link1.md", "b/link2.md", "docs/real.md")},
+        )
+
+    def test_symlink_resolution_and_snapshot_reads_stay_o1_subprocesses(self):
+        module_count = 25
+        modules = []
+        for idx in range(module_count):
+            mod = f"services/m{idx:02d}"
+            modules.append({"path": mod, "layer": "domain", "dependencies": [], "role": f"owner {idx}"})
+            self.write(f"{mod}/CLAUDE.md", f"# Owner {idx}\nBody for module {idx}\n".encode())
+            (self.repo / f"{mod}/AGENTS.md").symlink_to("CLAUDE.md")
+            self.write(f"{mod}/app.py", f"VALUE = {idx}\n".encode())
+
+        rule_lines = []
+        for idx in range(12):
+            rule_id = f"guard.rule-{idx:02d}"
+            detail_path = f"docs/rules/rule-{idx:02d}.md"
+            if idx == 11:
+                self.write(
+                    "docs/rules/shared-rule.md",
+                    (
+                        f"---\nid: {rule_id}\ntitle: Rule {idx}\n"
+                        "manifest: AGENTS.md#engineering-quality-policy\n---\n\n# Rule body\n"
+                    ).encode(),
+                )
+                (self.repo / detail_path).symlink_to("shared-rule.md")
+            else:
+                self.write(
+                    detail_path,
+                    (
+                        f"---\nid: {rule_id}\ntitle: Rule {idx}\n"
+                        "manifest: AGENTS.md#engineering-quality-policy\n---\n\n# Rule body\n"
+                    ).encode(),
+                )
+            rule_lines.append(
+                f"  - id: {rule_id}\n"
+                "    severity: block\n"
+                "    scope: [backend]\n"
+                f"    summary: Rule {idx} summary.\n"
+                f"    details: {detail_path}\n"
+                "    checker: review"
+            )
+        manifest = (
+            "# Root\n\n<!-- the-guard-policy:start -->\n```yaml\n"
+            "schema: the-guard-policy/v1\nrules:\n"
+            + "\n".join(rule_lines)
+            + "\n```\n<!-- the-guard-policy:end -->\n"
+        )
+        self.write("AGENTS.md", manifest.encode())
+        self.write(
+            ".guard/config.json",
+            json.dumps({"topology": {"layers": {"domain": ["domain"]}, "modules": modules}}).encode(),
+        )
+        base = self.commit("25 symlinked modules and 12 rules")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+
+        self.write("services/m00/app.py", b"VALUE = 999\n")
+        head = self.commit("touch one module")
+
+        candidate_paths = {
+            path
+            for idx in range(module_count)
+            for path in (f"services/m{idx:02d}/AGENTS.md", f"services/m{idx:02d}/CLAUDE.md")
+        }
+        claude_oids = {
+            _git(self.repo, "rev-parse", f"{head}:services/m{idx:02d}/CLAUDE.md")
+            for idx in range(module_count)
+        }
+
+        # 1) resolved_document_paths uses O(1) subprocesses and never reads regular CLAUDE.md bodies.
+        commands = []
+        batched_oids = []
+        real_batch = git_helpers.BaseFileReader._batch_contents
+
+        def record_batch(reader, oids):
+            batched_oids.extend(oids)
+            return real_batch(reader, oids)
+
+        with self.record_git(commands), patch.object(
+            git_helpers.BaseFileReader, "_batch_contents", new=record_batch
+        ):
+            resolved = resolved_document_paths(self.repo, head, candidate_paths)
+        self.assertTrue(all(f"services/m{idx:02d}/CLAUDE.md" in resolved for idx in range(module_count)))
+        self.assertLessEqual(len(commands), 8)
+        self.assertFalse(claude_oids.intersection(batched_oids))
+
+        # 2) changed_document_paths also resolves symlinks in O(1) subprocesses without reading regular bodies.
+        commands.clear()
+        batched_oids.clear()
+        agents_paths = [f"services/m{idx:02d}/AGENTS.md" for idx in range(module_count)]
+        with self.record_git(commands), patch.object(
+            git_helpers.BaseFileReader, "_batch_contents", new=record_batch
+        ):
+            changed = changed_document_paths(
+                self.repo, agents_paths, base, head, ["services/m03/CLAUDE.md"]
+            )
+        self.assertEqual(changed, {"services/m03/AGENTS.md"})
+        self.assertLessEqual(len(commands), 8)
+        self.assertFalse(claude_oids.intersection(batched_oids))
+
+        # 3) _snapshot_document_bodies reads all 25 symlinked docs in O(1) subprocesses with exact bodies.
+        commands.clear()
+        with self.record_git(commands):
+            bodies = _snapshot_document_bodies(self.repo, set(agents_paths), head)
+        self.assertLessEqual(len(commands), 8)
+        self.assertEqual(len(bodies), module_count)
+        for idx in range(module_count):
+            self.assertEqual(
+                bodies[f"services/m{idx:02d}/AGENTS.md"],
+                f"# Owner {idx}\nBody for module {idx}\n",
+            )
+
+        # 4) load_policy batches all 12 rule detail files (including symlink) in O(1) subprocesses.
+        config = load_config(self.repo, revision=head)
+        commands.clear()
+        with self.record_git(commands):
+            policy = load_policy(self.repo, revision=head, config=config)
+        self.assertEqual(len(policy.rules), 12)
+        self.assertLessEqual(len(commands), 8)
+
+        # 5) Full check-push scope + policy + contract digest pipeline stays O(1), not O(N),
+        #    and matches single-file reads byte-for-byte.
+        commands.clear()
+        with self.record_git(commands):
+            config = load_config(self.repo, revision=head)
+            scope = collect_review_scope(self.repo, config=config)
+            pol = load_policy(self.repo, revision=head, config=config)
+            digest = compute_review_contract_digest(
+                pol, config, repo_root=self.repo, revision=head, scope=scope
+            )
+        self.assertEqual(len(digest), 64)
+        self.assertLess(len(commands), 35)
+        with patch(
+            "the_guard.review.session.read_repository_files_batch",
+            side_effect=lambda root, paths, *, revision, **kw: {
+                p: git_helpers.read_repository_file(root, p, revision=revision) for p in paths
+            },
+        ):
+            single_digest = compute_review_contract_digest(
+                pol, config, repo_root=self.repo, revision=head, scope=scope
+            )
+        self.assertEqual(digest, single_digest)
+
+    def test_full_prompt_projects_declared_topology_by_scope_and_keeps_full_on_config_edit(self):
+        self.assertEqual(REVIEW_CONTRACT_VERSION, "v3")
+        unrelated_prose = "UNRELATED_PROSE_MARKER " + ("z" * 1500)
+        retired_prose = "RETIRED_PROSE_MARKER"
+        topology = {
+            "layers": {
+                "foundation": ["foundation"],
+                "domain": ["foundation", "domain"],
+                "surface": ["foundation", "domain", "surface"],
+            },
+            "modules": [
+                {
+                    "path": "services/touched",
+                    "layer": "domain",
+                    "dependencies": ["services/upstream"],
+                    "role": "Touched domain owner",
+                    "boundary_docs": ["docs/touched.md"],
+                },
+                {
+                    "path": "services/upstream",
+                    "layer": "foundation",
+                    "dependencies": [],
+                    "role": "Upstream foundation owner",
+                    "boundary_docs": ["docs/upstream.md"],
+                },
+                {
+                    "path": "services/downstream",
+                    "layer": "surface",
+                    "dependencies": ["services/touched"],
+                    "role": "Downstream surface owner",
+                    "boundary_docs": ["docs/downstream.md"],
+                },
+                {
+                    "path": "services/unrelated",
+                    "layer": "domain",
+                    "dependencies": ["services/upstream"],
+                    "role": unrelated_prose,
+                    "boundary_docs": ["docs/unrelated.md"],
+                },
+                {
+                    "path": "services/retired_mod",
+                    "dependencies": [],
+                    "retired": True,
+                    "role": retired_prose,
+                },
+            ],
+        }
+        self.write("docs/touched.md", b"# Touched\n")
+        self.write("docs/upstream.md", b"# Upstream\n")
+        self.write("docs/downstream.md", b"# Downstream\n")
+        self.write("docs/unrelated.md", b"# Unrelated\n")
+        self.write("services/touched/app.py", b"x = 1\n")
+        self.write(".guard/config.json", json.dumps({"topology": topology}).encode())
+        base = self.commit("declare topology")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+
+        # Case 1: .guard/config.json untouched -> project modules by (touched, neighbours, unrelated).
+        self.write("services/touched/app.py", b"x = 2\n")
+        self.commit("modify touched module only")
+        prompt = build_review_prompt(self.repo, collect_review_scope(self.repo))
+        topo_section = prompt.split("## Declared topology\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(".guard/config.json", topo_section)
+        self.assertIn("ARCHITECTURE.md", topo_section)
+        self.assertNotIn("UNRELATED_PROSE_MARKER", prompt)
+        self.assertNotIn("RETIRED_PROSE_MARKER", prompt)
+        self.assertNotIn("docs/unrelated.md", prompt)
+        rendered, _ = json.JSONDecoder().raw_decode(topo_section[topo_section.index("{"):])
+        by_path = {m["path"]: m for m in rendered["modules"]}
+        self.assertEqual(by_path["services/touched"]["role"], "Touched domain owner")
+        self.assertEqual(by_path["services/touched"]["boundary_docs"], ["docs/touched.md"])
+        self.assertEqual(by_path["services/upstream"]["role"], "Upstream foundation owner")
+        self.assertNotIn("boundary_docs", by_path["services/upstream"])
+        self.assertEqual(by_path["services/downstream"]["role"], "Downstream surface owner")
+        self.assertNotIn("boundary_docs", by_path["services/downstream"])
+        self.assertEqual(
+            by_path["services/unrelated"],
+            {"path": "services/unrelated", "layer": "domain", "dependencies": ["services/upstream"]},
+        )
+        self.assertEqual(
+            by_path["services/retired_mod"],
+            {"path": "services/retired_mod", "dependencies": [], "retired": True},
+        )
+
+        # Case 2: .guard/config.json modified -> retain complete declarations for all modules.
+        topology["modules"][0]["role"] = "Touched domain owner v2"
+        self.write(".guard/config.json", json.dumps({"topology": topology}).encode())
+        self.commit("update config")
+        prompt_full = build_review_prompt(self.repo, collect_review_scope(self.repo))
+        topo_full_section = prompt_full.split("## Declared topology\n", 1)[1].split("\n## ", 1)[0]
+        rendered_full, _ = json.JSONDecoder().raw_decode(
+            topo_full_section[topo_full_section.index("{"):]
+        )
+        by_path_full = {m["path"]: m for m in rendered_full["modules"]}
+        self.assertEqual(by_path_full["services/unrelated"]["role"], unrelated_prose)
+        self.assertEqual(by_path_full["services/unrelated"]["boundary_docs"], ["docs/unrelated.md"])
+        self.assertEqual(by_path_full["services/retired_mod"]["role"], retired_prose)
+        self.assertNotIn("other modules keep compact structural fields", topo_full_section)
