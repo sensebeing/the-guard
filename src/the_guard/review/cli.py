@@ -49,6 +49,27 @@ def should_update_after_review(command: str, exit_code: int | None) -> bool:
     )
 
 
+def _emit_check_push_json(
+    *,
+    status: str,
+    detail: str,
+    provider: str | None = None,
+    scope: object | None = None,
+    findings: list[dict[str, object]] | None = None,
+) -> None:
+    payload: dict[str, object] = {
+        "status": status,
+        "provider": provider,
+        "digest": getattr(scope, "patch_digest", None),
+        "head_sha": getattr(scope, "head_sha", None),
+        "merge_base": getattr(scope, "merge_base", None),
+        "detail": detail,
+    }
+    if findings is not None:
+        payload["findings"] = findings
+    print(json.dumps(payload, indent=2))
+
+
 def main(argv: list[str] | None = None, *, _from_root_cli: bool = False) -> int:
     values = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="guard review")
@@ -56,9 +77,11 @@ def main(argv: list[str] | None = None, *, _from_root_cli: bool = False) -> int:
     for name in ("run", "check-push", "probe", "publish-github"):
         p = sub.add_parser(name)
         p.add_argument("--repo-root", default=".")
-        p.add_argument("--main-branch", default=None)
+        p.add_argument("--main-branch", "--base", dest="main_branch", default=None)
         if name == "check-push":
             p.add_argument("--head", default="HEAD", help="Commit or ref to verify (default: HEAD)")
+        if name in ("run", "check-push", "publish-github"):
+            p.add_argument("--json", action="store_true")
         if name in ("run", "probe"):
             p.add_argument("--reprobe", action="store_true")
         if name == "publish-github":
@@ -70,12 +93,10 @@ def main(argv: list[str] | None = None, *, _from_root_cli: bool = False) -> int:
                 choices=list(GITHUB_PUBLISH_MODES),
                 default=None,
             )
-            p.add_argument("--json", action="store_true")
         if name == "run":
             p.add_argument("--provider", choices=PROVIDERS)
             p.add_argument("--force", action="store_true")
             p.add_argument("--note", "--rebuttal", default="")
-            p.add_argument("--json", action="store_true")
             p.add_argument("--github-pr", default=None, help="Publish attributable review to GitHub PR (owner/repo#number or URL)")
             p.add_argument("--github-dry-run", action="store_true")
             p.add_argument(
@@ -169,6 +190,11 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
             args.command == "check-push"
             and os.environ.get("THE_GUARD_REVIEW_ACTIVE") == "1"
         ):
+            if args.json:
+                _emit_check_push_json(
+                    status="EXEMPT",
+                    detail="Skipped while THE_GUARD_REVIEW_ACTIVE=1.",
+                )
             return 0
         scope = collect_review_scope(root, main_branch=main_branch, head_ref=head_ref)
         snapshot_config = load_config(root, revision=scope.head_sha)
@@ -193,18 +219,31 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
         ]
         if args.command == "check-push":
             if static_findings:
-                for finding in static_findings:
+                if args.json:
+                    _emit_check_push_json(
+                        status="NO-GO",
+                        provider="static",
+                        scope=scope,
+                        detail="Deterministic check failed.",
+                        findings=[asdict(f) for f in static_findings],
+                    )
+                else:
+                    for finding in static_findings:
+                        print(
+                            f"{finding.path}:{finding.line}: {finding.rule_id}: {finding.message}",
+                            file=sys.stderr,
+                        )
                     print(
-                        f"{finding.path}:{finding.line}: {finding.rule_id}: {finding.message}",
+                        "## Architecture Review Gate: NO-GO (deterministic check failed)",
                         file=sys.stderr,
                     )
-                print(
-                    "## Architecture Review Gate: NO-GO (deterministic check failed)",
-                    file=sys.stderr,
-                )
                 return 2
             if scope.is_exempt:
-                print(f"EXEMPT (digest={scope.patch_digest[:12]})")
+                detail = f"EXEMPT (digest={scope.patch_digest[:12]})"
+                if args.json:
+                    _emit_check_push_json(status="EXEMPT", scope=scope, detail=detail)
+                else:
+                    print(detail)
                 return 0
             current_contract_digest = compute_review_contract_digest(
                 snapshot_policy, snapshot_config, repo_root=root, revision=scope.head_sha, scope=scope,
@@ -218,14 +257,25 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
                 contract_digest=current_contract_digest,
             )
             if receipt is not None:
-                print(
-                    f"VERIFIED (provider={receipt.get('provider', 'unknown')}, digest={scope.patch_digest[:12]})"
-                )
+                provider = str(receipt.get("provider") or "unknown")
+                detail = f"VERIFIED (provider={provider}, digest={scope.patch_digest[:12]})"
+                if args.json:
+                    _emit_check_push_json(
+                        status="VERIFIED",
+                        provider=provider,
+                        scope=scope,
+                        detail=detail,
+                    )
+                else:
+                    print(detail)
                 return 0
-            print(
-                diagnose_missing_receipt(root, scope, contract_digest=current_contract_digest),
-                file=sys.stderr,
+            detail = diagnose_missing_receipt(
+                root, scope, contract_digest=current_contract_digest
             )
+            if args.json:
+                _emit_check_push_json(status="NO-GO", scope=scope, detail=detail)
+            else:
+                print(detail, file=sys.stderr)
             return 2
         if static_findings:
             result = ReviewResult(
@@ -309,10 +359,23 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
         )
         return 0 if result.verdict == "GO" else 2
     except PolicyError as exc:
-        sys.stderr.write(f"## Architecture Review: NO-GO\n\n- policy error: {exc}\n")
+        if args.command == "check-push" and args.json:
+            _emit_check_push_json(
+                status="NO-GO",
+                provider="static",
+                detail=f"Policy error: {exc}",
+            )
+        else:
+            sys.stderr.write(f"## Architecture Review: NO-GO\n\n- policy error: {exc}\n")
         return 2
     except (OSError, ValueError, RuntimeError) as exc:
-        print(f"CHECKER_UNAVAILABLE: {exc}", file=sys.stderr)
+        if args.command == "check-push" and args.json:
+            _emit_check_push_json(
+                status="ERROR",
+                detail=f"CHECKER_UNAVAILABLE: {exc}",
+            )
+        else:
+            print(f"CHECKER_UNAVAILABLE: {exc}", file=sys.stderr)
         return 3
 
 

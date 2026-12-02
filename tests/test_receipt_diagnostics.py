@@ -185,3 +185,57 @@ class ReceiptDiagnosticsTests(ArchitectureReviewTestCase):
                 })
                 status["source_tree_digest"] = "stale"
                 self.assertEqual(session.active_guard_runtime()["guard_sha"], "")
+
+    def test_check_push_json_reports_verified_and_v2_to_v3_version_drift(self) -> None:
+        self.assertEqual(REVIEW_CONTRACT_VERSION, "v3")
+        with TemporaryDirectory() as tmp:
+            repo, _ = self._init_repo(Path(tmp))
+            (repo / "app.py").write_text("value = 1\n", encoding="utf-8")
+            _git(repo, "add", "app.py")
+            _git(repo, "commit", "-m", "add app")
+            scope = collect_review_scope(repo)
+            config = load_config(repo, revision=scope.head_sha)
+            policy = load_policy(repo, revision=scope.head_sha, config=config)
+            contract = session.compute_review_contract_digest(
+                policy, config, repo_root=repo, revision=scope.head_sha, scope=scope,
+            )
+            receipt_path = save_receipt(
+                repo,
+                session.ReviewResult(
+                    verdict="GO", summary="Reviewed", blocking_findings=(), provider="codex",
+                    patch_digest=scope.patch_digest, head_sha=scope.head_sha, merge_base=scope.merge_base,
+                ),
+                contract_digest=contract,
+                task_blueprint_anchors=scope.task_blueprint_anchors,
+            )
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                code = review_main(
+                    ["check-push", "--repo-root", str(repo), "--base", "origin/main", "--json"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(err.getvalue(), "")
+            verified = json.loads(out.getvalue())
+            self.assertEqual(verified["status"], "VERIFIED")
+            self.assertEqual(verified["provider"], "codex")
+            self.assertEqual(verified["digest"], scope.patch_digest)
+
+            # v2 receipt against v3 verifier produces structured NO-GO with explicit version mismatch.
+            v2_receipt = {**receipt, "review_contract_version": "v2", "contract_digest": "1" * 64}
+            receipt_path.write_text(json.dumps(v2_receipt), encoding="utf-8")
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                code = review_main(
+                    ["check-push", "--repo-root", str(repo), "--base", "origin/main", "--json"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 2)
+            self.assertEqual(err.getvalue(), "")
+            drift = json.loads(out.getvalue())
+            self.assertEqual(drift["status"], "NO-GO")
+            self.assertIsNone(drift["provider"])
+            self.assertEqual(drift["digest"], scope.patch_digest)
+            self.assertIn("runtime mismatch", drift["detail"])
+            self.assertIn("review_contract_version=v2", drift["detail"])
+            self.assertIn("review_contract_version=v3", drift["detail"])

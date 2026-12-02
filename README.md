@@ -427,10 +427,10 @@ prior review evidence.
 | `guard check` | Validate policy manifest and run deterministic topology checks on changed files (`--policy-only`, `--base`, `--file`, `--github-pr`, `--github-publish-mode`, `--json`). |
 | `guard topology sync` / `check` / `audit` | Safely refresh inventory, check changed scope, or audit the whole repository. |
 | `guard distill` | Emit repository module inventory, tooling signals, and code samples for agent-assisted rule distillation. |
-| `guard review` / `guard review run` | Run independent agent architecture review on committed changes (`--provider`, `--force`, `--note`, `--github-pr`, `--github-publish-mode`). |
-| `guard check-push` | Verify that current `HEAD` has a matching `GO` review receipt or is review-exempt (ordinary prose or lockfile-only changes). |
-| `guard review publish-github` | Publish an attributable GitHub Check Run or PR review from JSON input (`--pr`, `--input-json`, `--github-publish-mode`, `--dry-run`, `--json`). |
-| `guard probe` | Discover and configure local reviewer agent CLIs (`--priority-order`, `--provider-model`, `--reprobe`). |
+| `guard review` / `guard review run` | Run independent agent architecture review on committed changes (`--base`/`--main-branch`, `--provider`, `--force`, `--note`, `--github-pr`, `--github-publish-mode`, `--json`). |
+| `guard check-push` | Verify that current `HEAD` (or `--head <rev>`) has a matching `GO` review receipt or is review-exempt (`--base`/`--main-branch`, `--json`). |
+| `guard review publish-github` | Publish an attributable GitHub Check Run or PR review from JSON input (`--pr`, `--base`/`--main-branch`, `--input-json`, `--github-publish-mode`, `--dry-run`, `--json`). |
+| `guard probe` | Discover and configure local reviewer agent CLIs (`--base`/`--main-branch`, `--priority-order`, `--provider-model`, `--reprobe`). |
 | `guard hook edit-guard` | Post-edit hook for coding agents (reads `tool_input.file_path` from JSON stdin). |
 | `guard hook main-push-gate` | Git `pre-push` hook enforcing valid review receipts before pushing to protected branches. |
 | `guard status` | Inspect local checkout, global skill symlinks, and persisted auto-update status (`--json`). |

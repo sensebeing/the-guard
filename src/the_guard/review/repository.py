@@ -30,8 +30,6 @@ from .contract import (
     SubmoduleChange,
 )
 from .documents import (
-    architecture_document_paths,
-    boundary_document_paths,
     changed_document_paths,
     changed_task_blueprints,
     contract_document_paths,
@@ -53,6 +51,7 @@ from .session import (
     compute_review_contract_digest,
     list_review_sessions,
     receipt_payload,
+    scoped_contract_document_paths,
 )
 from .session import (
     load_review_session as _load_session_record,
@@ -776,15 +775,25 @@ def previous_review_scope(
 def contract_change_causes(
     repo_root: Path, scope: ReviewScope, prior_head: str, config: GuardConfig, policy: Policy,
 ) -> tuple[str, ...]:
-    touched, _, _ = resolve_scope_modules(repo_root, scope, config, revision=scope.head_sha)
-    declared_modules = {module["path"]: module for module in config.topology.get("modules", ())}
+    modes: dict[str, str] = {}
+    touched, _, _ = resolve_scope_modules(
+        repo_root, scope, config, revision=scope.head_sha, snapshot_modes=modes
+    )
     applicable = applicable_policy_rules(
         policy, scope, config, touched, repo_root=repo_root, revision=scope.head_sha,
     )
-    candidates = architecture_document_paths(config) | {rule.details for rule in applicable}
-    candidates.add(".guard/config.json")
-    for module in touched:
-        candidates.update(boundary_document_paths(declared_modules.get(module, {"path": module})))
+    candidates = (
+        scoped_contract_document_paths(
+            config,
+            scope,
+            touched,
+            repo_root=repo_root,
+            revision=scope.head_sha,
+            snapshot_modes=modes,
+        )
+        | {rule.details for rule in applicable}
+        | {".guard/config.json"}
+    )
     paths = resolved_document_paths(repo_root, scope.head_sha, candidates)
     changed = _git(
         repo_root, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",

@@ -3535,3 +3535,176 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             self.assertIn("## Prior-GO Scope Guardrail", go_inc_prompt)
             self.assertIn("already reached `GO`", go_inc_prompt)
             self.assertEqual(r1.verdict, "NO-GO")
+
+    def test_review_cli_base_alias_and_check_push_json_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._init_repo(Path(td))
+            (repo / "README.md").write_text("# Docs only\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "exempt prose edit")
+
+            # 1) check-push --base origin/main --json on EXEMPT path.
+            exempt_scope = collect_review_scope(repo, main_branch="origin/main")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = review_main(
+                    ["check-push", "--repo-root", str(repo), "--base", "origin/main", "--json"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 0, stderr.getvalue())
+            exempt_payload = json.loads(stdout.getvalue())
+            self.assertEqual(exempt_payload["status"], "EXEMPT")
+            self.assertIsNone(exempt_payload["provider"])
+            self.assertEqual(exempt_payload["digest"], exempt_scope.patch_digest)
+            self.assertEqual(exempt_payload["head_sha"], exempt_scope.head_sha)
+            self.assertEqual(exempt_payload["merge_base"], exempt_scope.merge_base)
+            self.assertIn("EXEMPT", exempt_payload["detail"])
+
+            # 2) check-push --base origin/main --json on missing-receipt NO-GO path.
+            (repo / "services/a").mkdir(parents=True)
+            (repo / "services/a/app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            _git(repo, "add", "services/a/app.py")
+            _git(repo, "commit", "-m", "reviewable python edit")
+            code_scope = collect_review_scope(repo, main_branch="origin/main")
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = review_main(
+                    ["check-push", "--repo-root", str(repo), "--base", "origin/main", "--json"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 2)
+            self.assertEqual(stderr.getvalue(), "")
+            nogo_payload = json.loads(stdout.getvalue())
+            self.assertEqual(nogo_payload["status"], "NO-GO")
+            self.assertIsNone(nogo_payload["provider"])
+            self.assertEqual(nogo_payload["digest"], code_scope.patch_digest)
+            self.assertIn("missing review receipt", nogo_payload["detail"])
+
+            # 3) review run --base origin/main and implicit review --base origin/main both route main_branch.
+            recorded_bases: list[str] = []
+
+            def fake_run(root_arg, **kwargs):
+                recorded_bases.append(kwargs["main_branch"])
+                return run_architecture_review(
+                    root_arg,
+                    scope=kwargs["scope"],
+                    config=kwargs["config"],
+                    policy=kwargs["policy"],
+                    main_branch=kwargs["main_branch"],
+                    reviewer_fn=lambda _p: {
+                        "verdict": "GO",
+                        "summary": "Clean change",
+                        "blocking_findings": [],
+                    },
+                )
+
+            with patch("the_guard.review.cli.run_architecture_review", side_effect=fake_run):
+                for argv in (
+                    ["run", "--repo-root", str(repo), "--base", "origin/main", "--json"],
+                    ["--repo-root", str(repo), "--base", "origin/main", "--json"],
+                ):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(review_main(argv, _from_root_cli=True), 0)
+                    self.assertEqual(json.loads(out.getvalue())["verdict"], "GO")
+            self.assertEqual(recorded_bases, ["origin/main", "origin/main"])
+
+            # 4) check-push --base origin/main --json on VERIFIED path (both via review_main and root CLI).
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = review_main(
+                    ["check-push", "--repo-root", str(repo), "--base", "origin/main", "--json"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 0, stderr.getvalue())
+            verified_payload = json.loads(stdout.getvalue())
+            self.assertEqual(verified_payload["status"], "VERIFIED")
+            self.assertEqual(verified_payload["provider"], "test-fn")
+            self.assertEqual(verified_payload["digest"], code_scope.patch_digest)
+            self.assertIn("VERIFIED", verified_payload["detail"])
+
+            proc = subprocess.run(
+                [sys.executable, str(GATE_CLI), "check-push", "--repo-root", str(repo), "--base", "origin/main", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["status"], "VERIFIED")
+
+            # 5) probe --base origin/main and publish-github --base origin/main both accept --base.
+            with patch(
+                "the_guard.review.cli.resolve_provider_order",
+                return_value=([("codex", "/bin/codex")], {"preferred_provider": "codex"}),
+            ):
+                probe_out = io.StringIO()
+                with contextlib.redirect_stdout(probe_out):
+                    self.assertEqual(
+                        review_main(
+                            ["probe", "--repo-root", str(repo), "--base", "origin/main"],
+                            _from_root_cli=True,
+                        ),
+                        0,
+                    )
+                self.assertEqual(json.loads(probe_out.getvalue())["preferred_provider"], "codex")
+
+            pub_out = io.StringIO()
+            with contextlib.redirect_stdout(pub_out):
+                self.assertEqual(
+                    review_main(
+                        [
+                            "publish-github",
+                            "--repo-root",
+                            str(repo),
+                            "--base",
+                            "origin/main",
+                            "--pr",
+                            "org/repo#1",
+                            "--dry-run",
+                            "--json",
+                        ],
+                        _from_root_cli=True,
+                    ),
+                    0,
+                )
+            self.assertEqual(json.loads(pub_out.getvalue())["status"], "dry_run")
+
+            # 6) check-push --json on deterministic static failure path.
+            (repo / ".guard").mkdir()
+            (repo / ".guard/config.json").write_text(
+                json.dumps(
+                    {
+                        "topology": {
+                            "forbidden_patterns": [
+                                {
+                                    "scope_prefixes": ["services/a"],
+                                    "literal_or_regex": "FORBIDDEN_TOKEN",
+                                    "literal": True,
+                                    "rule_id": "guard.single-source-of-truth",
+                                    "message": "forbidden token",
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "services/a/app.py").write_text("VALUE = 'FORBIDDEN_TOKEN'\n", encoding="utf-8")
+            _git(repo, "add", ".guard/config.json", "services/a/app.py")
+            _git(repo, "commit", "-m", "introduce static violation")
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = review_main(
+                    ["check-push", "--repo-root", str(repo), "--base", "origin/main", "--json"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 2)
+            self.assertEqual(stderr.getvalue(), "")
+            static_payload = json.loads(stdout.getvalue())
+            self.assertEqual(static_payload["status"], "NO-GO")
+            self.assertEqual(static_payload["provider"], "static")
+            self.assertEqual(static_payload["detail"], "Deterministic check failed.")
+            self.assertTrue(static_payload["findings"])
+            self.assertEqual(static_payload["findings"][0]["rule_id"], "guard.single-source-of-truth")

@@ -10,6 +10,14 @@ topic branch, push it to `origin`, open a GitHub PR with `gh pr create`, review 
 `the-guard-reviewer[bot]`), and merge with `gh pr merge` rather than pushing directly to `main`.
 The local `pre-push` hook rejects direct pushes to `main` in this mode.
 
+Review CLI subcommands (`run`, `check-push`, `probe`, `publish-github`) accept `--base` as an
+alias for `--main-branch`, and `guard check-push --json` (`guard review check-push --json`)
+outputs structured JSON (`status`, `provider`, `digest`, `head_sha`, `merge_base`, `detail`)
+across `VERIFIED`, `EXEMPT`, and `NO-GO` paths. After merging review contract or CLI changes to
+`main`, run `guard self-update` in the main checkout and synchronize downstream pinned revisions
+(such as `tools/alter-ci/pyproject.toml`, `Dockerfile.quality-gates`, and `uv.lock`) so CI and
+local hooks stay aligned on the same `the-guard` commit.
+
 ## Architecture
 
 The executable module map in `.guard/config.json` is authoritative. Foundation

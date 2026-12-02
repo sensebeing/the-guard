@@ -52,12 +52,17 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   `GIT_DIR` using the list from `git_helpers`. It finds `guard` on `PATH` or falls back to
   `~/.local/bin/guard` and passes the complete ref update stream.
 - `auto_update` owns checkout selection, package-tree digest verification, package activation, `guard self-update`, installed uv-tool repair, global skill symlink repair, and background update state in `~/.config/the-guard`. The default installation migrates legacy update metadata and rotates the update log at 512 KiB, keeping one backup. Both CLI entry points use the same checkout selection as package bootstrap. A Git source compares against its own HEAD, and a VCS install compares against its PEP 610 commit. Without per-install provenance, an installed package can use a clean `~/the-guard` checkout at the globally installed commit if its own package digest differs. Bootstrap redirects submodule imports to the checkout, then reloads the Git helpers and updater in dependency order. The original package remains the baseline for CLI delegation. CLI workflows and hooks schedule background updates. Snapshot-bound inspection of the guard checkout from its worktree remains local.
-- Review Contract `v2` retains the first reviewed head and binding task blueprint revisions.
+- Review Contract `v3` retains the first reviewed head and binding task blueprint revisions.
   Receipt reuse and carry-forward require the scoped `contract_digest`, which covers
   `REVIEW_CONTRACT_VERSION`, repository configuration, applicable policy rules, root instructions,
-  architecture documents, touched-module boundary documents, touched and one-hop module
-  declarations, and any branch-authored `.guard/config.json` delta (`branch_changed` modules and
-  `branch_changed_rules` scoped-rule diffs) computed against the merge base. Unrelated upstream
+  touched-module boundary documents, global architecture blueprints only when modified in
+  `scope.changed_files` (shared via `scoped_contract_document_paths` between receipt hashing and
+  `contract_change_causes`), touched module declarations (including `role` and `boundary_docs`),
+  one-hop neighbour structural projections (`path`, `layer`, `dependencies`, `retired`, omitting
+  free-text neighbour `role` prose without shrinking prompts), and any branch-authored
+  `.guard/config.json` delta (`branch_changed` modules and `branch_changed_rules` scoped-rule diffs)
+  computed against the merge base. Concurrent upstream edits to untouched global blueprints (such as
+  `ARCHITECTURE.md`) or neighbour `role` prose preserve `GO` receipts across rebases. Unrelated upstream
   module declarations and unrelated scoped rules stay outside the digest even when the branch
   itself edits `.guard/config.json`, and mechanical `.guard/config.json` rebases with semantically
   identical branch deltas carry forward `GO` receipts and resume incremental sessions without false
@@ -70,7 +75,7 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   applicable policy rules' structural metadata (without `detail_body`), global rules, root
   configuration (including `topology.architecture_docs` and `review.rule_scope_globs`) and root
   instructions (`manifest_file`). Narrative architecture blueprint bodies
-  (`architecture_blueprint_paths`), touched or one-hop-neighbour `role` prose edits, and strictly
+  (`architecture_blueprint_paths`) modified by the branch, touched-module `role` prose edits, and strictly
   upstream applicable rule-detail prose edits preserve an eligible warm session while invalidating
   the receipt and delivering bounded deltas (`## Updated Policy Rules` for rule details) for
   incremental refresh, failing closed to a full review on >8,000-char rule diffs, document-budget
@@ -209,8 +214,10 @@ unchanged inbound imports throughout the repository. Active declarations cannot 
 within a retired path.
 
 Review CLI, `guard check --github-pr`, check-push and protected-push checks read the exact target Git snapshot directly,
-without creating temporary worktrees. `guard review check-push --head <rev>` verifies a
-specific commit or ref and defaults to `HEAD` when omitted. Exact snapshot reads use committed
+without creating temporary worktrees. Review CLI subcommands (`run`, `check-push`, `probe`, `publish-github`)
+accept `--base` as an alias for `--main-branch`. `guard review check-push --head <rev>` verifies a
+specific commit or ref and defaults to `HEAD` when omitted, and `--json` emits structured status output
+(`status`, `provider`, `digest`, `head_sha`, `merge_base`, `detail`, plus `findings` on static failure). Exact snapshot reads use committed
 submodule metadata, reject unavailable blobs and disable working-tree rename inference for both
 baseline and target reads. Binary assets do not count as import coverage. Dirty local files
 cannot alter the verdict. Deterministic
