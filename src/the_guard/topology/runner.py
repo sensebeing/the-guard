@@ -17,6 +17,7 @@ from ..git_helpers import (
 )
 from ..policy import load_policy
 from .configured import check_configured, in_scope
+from .imports import _UNSET_AST, parse_python_ast
 from .paths import is_excluded_topology_path
 from .python import _check_python_file
 from .swift import _check_swift_file
@@ -95,6 +96,7 @@ def run_topology_guard(
         changed = (
             compute_changed_lines(baseline, text) if baseline is not None else None
         )
+        py_tree = parse_python_ast(text, path) if path.endswith(".py") else _UNSET_AST
         lexical = active_rules and not is_excluded_topology_path(path)
         current = []
         if (
@@ -109,7 +111,7 @@ def run_topology_guard(
             )
         ):
             current = _check_python_file(
-                path, text, baseline, changed, exempt_tag=config.exempt_tag
+                path, text, baseline, changed, exempt_tag=config.exempt_tag, tree=py_tree
             )
         elif (
             lexical
@@ -128,6 +130,7 @@ def run_topology_guard(
         findings.extend(check_configured(
             path, text, baseline, changed, config,
             check_unregistered=not full_scan, check_retired_edits=not full_scan,
+            tree=py_tree,
         ))
     return findings
 

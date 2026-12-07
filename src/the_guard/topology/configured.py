@@ -12,13 +12,25 @@ from typing import Any, Literal
 from ..config import GuardConfig
 from ..finding import Finding, _line_exempts_rule
 from .discovery import candidate_module_for_path
-from .imports import extract_imports, owner_module, resolve_target_module
+from .imports import (
+    _UNSET_AST,
+    extract_imports,
+    owner_module,
+    parse_python_ast,
+    resolve_target_module,
+)
 from .paths import is_excluded_topology_path
 
 _SQL_CLAUSE = r"\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+"
 _SQL_CLAUSE_RE = re.compile(_SQL_CLAUSE, re.I)
 # These re.I matches for ASCII letters are not preserved by str.lower().
 _SQL_ASCII_CASE_EQUIVALENTS = str.maketrans({"İ": "i", "ı": "i", "ſ": "s"})
+
+
+def _normalize_sql_search_text(text: str) -> str:
+    if not text.isascii():
+        text = text.translate(_SQL_ASCII_CASE_EQUIVALENTS)
+    return text.lower()
 
 
 def in_scope(path: str, prefixes: Sequence[str]) -> bool:
@@ -43,15 +55,19 @@ def _forbidden_pattern(expression: str, literal: bool) -> re.Pattern[str]:
     return re.compile(re.escape(expression) if literal else expression)
 
 
-def sql_spans(text: str, path: str) -> list[tuple[int, int, str]]:
+def sql_spans(
+    text: str,
+    path: str,
+    *,
+    tree: ast.AST | None | object = _UNSET_AST,
+) -> list[tuple[int, int, str]]:
     if path.endswith(".py"):
-        try:
-            tree = ast.parse(text)
-        except SyntaxError:
+        parsed = parse_python_ast(text, path) if tree is _UNSET_AST else tree
+        if not isinstance(parsed, ast.AST):
             return []
         return [
             (n.lineno, n.end_lineno, n.value)
-            for n in ast.walk(tree)
+            for n in ast.walk(parsed)
             if isinstance(n, ast.Constant) and isinstance(n.value, str)
         ]
     return [
@@ -70,15 +86,23 @@ def check_configured(
     *,
     check_unregistered: bool = True,
     check_retired_edits: bool = True,
+    tree: ast.AST | None | object = _UNSET_AST,
 ) -> list[Finding]:
     findings = []
     topology = config.topology
     prefix = config.rule_id_prefix
     lines = text.splitlines()
+    parsed_tree = (
+        parse_python_ast(text, path)
+        if path.endswith(".py") and tree is _UNSET_AST
+        else tree
+    )
 
     @lru_cache(maxsize=1)
     def _get_spans() -> list[tuple[int, int, str]]:
-        return sql_spans(text, path)
+        if parsed_tree is _UNSET_AST:
+            return sql_spans(text, path)
+        return sql_spans(text, path, tree=parsed_tree)
 
     @lru_cache(maxsize=1)
     def _get_base_spans() -> list[tuple[int, int, str]]:
@@ -97,30 +121,38 @@ def check_configured(
                 f"Retired module '{retired_module}' is delete-only.",
             ))
 
-    for rule in topology.get("exclusive_sql_owners", []):
-        if path in rule["owners"]:
-            continue
-        rule_id = rule.get("rule_id", prefix + "single-source-of-truth")
-        pattern = sql_pattern(rule["table"])
-        for start, end, value in _get_spans():
-            if (
-                pattern.search(value)
-                and _is_range_touched(changed_lines, start, end)
-                and not _line_exempts_rule(
-                    lines[start - 1], rule_id, exempt_tag=config.exempt_tag
-                )
-            ):
-                findings.append(
-                    Finding(
-                        rule.get("rule_id", prefix + "single-source-of-truth"),
-                        path,
-                        start,
-                        rule.get(
-                            "message",
-                            f"SQL for '{rule['table']}' belongs exclusively to {rule['owners']}",
-                        ),
+    exclusive_rules = [
+        rule
+        for rule in topology.get("exclusive_sql_owners", [])
+        if path not in rule["owners"]
+    ]
+    if exclusive_rules:
+        text_lower = _normalize_sql_search_text(text)
+        for rule in exclusive_rules:
+            table = rule["table"]
+            if table.isascii() and table.lower() not in text_lower:
+                continue
+            rule_id = rule.get("rule_id", prefix + "single-source-of-truth")
+            pattern = sql_pattern(table)
+            for start, end, value in _get_spans():
+                if (
+                    pattern.search(value)
+                    and _is_range_touched(changed_lines, start, end)
+                    and not _line_exempts_rule(
+                        lines[start - 1], rule_id, exempt_tag=config.exempt_tag
                     )
-                )
+                ):
+                    findings.append(
+                        Finding(
+                            rule_id,
+                            path,
+                            start,
+                            rule.get(
+                                "message",
+                                f"SQL for '{table}' belongs exclusively to {rule['owners']}",
+                            ),
+                        )
+                    )
     retired = topology.get("retired_tables", [])
     if isinstance(retired, dict):
         retired = [retired]
@@ -140,9 +172,7 @@ def check_configured(
         touched_blob = "\n".join(line for _, line in touched_lines)
         if not _SQL_CLAUSE_RE.search(touched_blob):
             continue
-        if not touched_blob.isascii():
-            touched_blob = touched_blob.translate(_SQL_ASCII_CASE_EQUIVALENTS)
-        touched_blob_lower = touched_blob.lower()
+        touched_blob_lower = _normalize_sql_search_text(touched_blob)
         for table in rule["tables"]:
             if table.isascii() and table.lower() not in touched_blob_lower:
                 continue
@@ -167,30 +197,52 @@ def check_configured(
                         f"Retired table '{table}' is delete-only ({base_count} -> {current_count} SQL references).",
                     )
                 )
-    for rule in topology.get("forbidden_patterns", []):
-        if not in_scope(path, rule.get("scope_prefixes", [""])):
-            continue
-        rule_id = rule.get("rule_id", prefix + "single-source-of-truth")
-        expression = rule["literal_or_regex"]
-        pattern = _forbidden_pattern(expression, bool(rule.get("literal", False)))
-        for number, line in enumerate(lines, 1):
-            if (
-                _is_range_touched(changed_lines, number, number)
-                and not line.lstrip().startswith(("#", "//"))
-                and pattern.search(line)
-                and not _line_exempts_rule(line, rule_id, exempt_tag=config.exempt_tag)
-            ):
-                findings.append(
-                    Finding(
-                        rule.get("rule_id", prefix + "single-source-of-truth"),
-                        path,
-                        number,
-                        rule.get(
-                            "message", f"Forbidden dependency pattern: {expression}"
-                        ),
-                    )
+    forbidden_rules = [
+        rule
+        for rule in topology.get("forbidden_patterns", [])
+        if in_scope(path, rule.get("scope_prefixes", [""]))
+    ]
+    if forbidden_rules:
+        if changed_lines is None:
+            candidate_lines = [
+                (number, line)
+                for number, line in enumerate(lines, 1)
+                if not line.lstrip().startswith(("#", "//"))
+            ]
+        else:
+            candidate_lines = [
+                (number, lines[number - 1])
+                for number in sorted(changed_lines)
+                if 1 <= number <= len(lines)
+                and not lines[number - 1].lstrip().startswith(("#", "//"))
+            ]
+        if candidate_lines:
+            for rule in forbidden_rules:
+                rule_id = rule.get("rule_id", prefix + "single-source-of-truth")
+                expression = rule["literal_or_regex"]
+                pattern = _forbidden_pattern(
+                    expression, bool(rule.get("literal", False))
                 )
-    imports = extract_imports(path, text, config.module_doc_roots)
+                for number, line in candidate_lines:
+                    if pattern.search(line) and not _line_exempts_rule(
+                        line, rule_id, exempt_tag=config.exempt_tag
+                    ):
+                        findings.append(
+                            Finding(
+                                rule_id,
+                                path,
+                                number,
+                                rule.get(
+                                    "message",
+                                    f"Forbidden dependency pattern: {expression}",
+                                ),
+                            )
+                        )
+    imports = (
+        extract_imports(path, text, config.module_doc_roots)
+        if parsed_tree is _UNSET_AST
+        else extract_imports(path, text, config.module_doc_roots, tree=parsed_tree)
+    )
     findings.extend(
         _check_module_imports(
             path,
@@ -235,7 +287,11 @@ def check_configured(
 
 
 def _is_range_touched(changed: set[int] | None, start: int, end: int) -> bool:
-    return changed is None or bool(changed.intersection(range(start, end + 1)))
+    if changed is None:
+        return True
+    if start == end:
+        return start in changed
+    return bool(changed.intersection(range(start, end + 1)))
 
 
 def check_module_imports(

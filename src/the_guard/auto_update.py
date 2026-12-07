@@ -598,6 +598,46 @@ def maybe_trigger_background_auto_update(
         return True
 
 
+def _is_hex_sha40(value: str) -> bool:
+    return len(value) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+
+def _fast_checkout_head_on_main(checkout: Path) -> tuple[bool, str | None]:
+    """Read local .git/HEAD and refs/heads/main without spawning git subprocesses."""
+    git_dir = checkout / ".git"
+    if not git_dir.is_dir() or (git_dir / "reftable").exists():
+        return True, None
+    try:
+        head_text = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return True, None
+    if not head_text:
+        return True, None
+    if head_text != "ref: refs/heads/main":
+        return False, None
+    ref_path = git_dir / "refs" / "heads" / "main"
+    try:
+        sha = ref_path.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        sha = None
+    except OSError:
+        return True, None
+    if sha is not None:
+        return (True, sha.lower()) if _is_hex_sha40(sha) else (True, None)
+    try:
+        packed_text = (git_dir / "packed-refs").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True, None
+    for line in packed_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "^")):
+            continue
+        sha_part, sep, ref_name = stripped.partition(" ")
+        if sep and ref_name.strip() == "refs/heads/main" and _is_hex_sha40(sha_part):
+            return True, sha_part.lower()
+    return True, None
+
+
 def _newer_checkout_package(
     *,
     home_dir: Path | None = None,
@@ -619,6 +659,24 @@ def _newer_checkout_package(
             return None
         if not (checkout / ".git").exists():
             return None
+        on_main, fast_sha = _fast_checkout_head_on_main(checkout)
+        if not on_main:
+            return None
+        current_repo = PACKAGE_DIR.parents[1]
+        current_is_git = (current_repo / ".git").exists()
+        installed_commit = None if current_is_git else _installed_vcs_commit(PACKAGE_DIR)
+        if (
+            fast_sha is not None
+            and not current_is_git
+            and installed_commit is not None
+            and installed_commit.lower() == fast_sha
+        ):
+            return None
+        trees_differ: bool | None = None
+        if not current_is_git and installed_commit is None:
+            if compute_package_tree_digest(package) == compute_package_tree_digest(PACKAGE_DIR):
+                return None
+            trees_differ = True
         if active_repo_root is not None and _is_same_git_repo(Path(active_repo_root), checkout):
             return None
         git = ["git", "-C", str(checkout)]
@@ -627,16 +685,15 @@ def _newer_checkout_package(
         if _subprocess_run([*git, "status", "--porcelain"], 20).strip():
             return None
         checkout_sha = _subprocess_run([*git, "rev-parse", "HEAD"], 20).strip()
-        current_repo = PACKAGE_DIR.parents[1]
         allow_same_commit = False
-        if (current_repo / ".git").exists():
+        if current_is_git:
             if _is_same_git_repo(current_repo, checkout):
                 return None
             baseline = _subprocess_run(
                 ["git", "-C", str(current_repo), "rev-parse", "HEAD"], 20
             ).strip()
         else:
-            baseline = _installed_vcs_commit(PACKAGE_DIR)
+            baseline = installed_commit
             if baseline is None:
                 metadata = load_auto_update_status(home_dir=home_dir, state_dir=state_dir, env=env) or {}
                 installed_sha = metadata.get("installed_sha")
@@ -653,7 +710,7 @@ def _newer_checkout_package(
                 return None
         else:
             _subprocess_run([*git, "merge-base", "--is-ancestor", baseline_sha, checkout_sha], 20)
-        if compute_package_tree_digest(package) == compute_package_tree_digest(PACKAGE_DIR):
+        if trees_differ is None and compute_package_tree_digest(package) == compute_package_tree_digest(PACKAGE_DIR):
             return None
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return None

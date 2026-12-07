@@ -1,5 +1,6 @@
 """Read paths remain pure and efficient; owner/retirement rules ratchet changed code only."""
 
+import ast
 import json
 import os
 import subprocess
@@ -1642,3 +1643,153 @@ import '../orca-workspace/index.ts';
             config,
         )
         self.assertEqual([f.line for f in findings], [1, 2])
+
+    def test_run_topology_guard_parses_each_python_file_once(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            self.assertEqual(
+                main(["init", "--repo-root", str(self.root), "--preset", "core"]), 0
+            )
+        self.config(
+            {
+                "exclusive_sql_owners": [
+                    {"table": "active_jobs", "owners": ["src/owner.py"]},
+                    {"table": "untouched_table", "owners": ["src/owner.py"]},
+                ],
+                "forbidden_imports": [
+                    {"scope_prefixes": ["src/"], "imports": ["internal.storage"]}
+                ],
+                "forbidden_patterns": [
+                    {
+                        "scope_prefixes": ["src/"],
+                        "literal_or_regex": "/private-state",
+                        "literal": True,
+                    },
+                    {
+                        "scope_prefixes": ["src/"],
+                        "literal_or_regex": "legacy_token",
+                        "literal": True,
+                    },
+                ],
+            }
+        )
+        valid_path = "src/api.py"
+        self.write(
+            valid_path,
+            "\n".join(
+                [
+                    "from internal.storage import rows",
+                    "def get_item():",
+                    '    query = "SELECT * FROM active_jobs FOR UPDATE"',
+                    '    return "/private-state"',
+                ]
+            )
+            + "\n",
+        )
+        with patch("ast.parse", wraps=ast.parse) as parse_spy:
+            findings = run_topology_guard(self.root, [valid_path])
+        self.assertEqual(parse_spy.call_count, 1)
+        self.assertEqual(
+            {(f.rule_id, f.line) for f in findings},
+            {
+                ("guard.service-boundaries", 1),
+                ("guard.architecture-simplicity", 3),
+                ("guard.single-source-of-truth", 3),
+                ("guard.single-source-of-truth", 4),
+            },
+        )
+
+        broken_path = "src/broken.py"
+        self.write(
+            broken_path,
+            'from internal.storage import rows\nquery = "SELECT * FROM active_jobs"\ndef broken(:\n',
+        )
+        with patch("ast.parse", wraps=ast.parse) as parse_spy:
+            broken_findings = run_topology_guard(self.root, [broken_path])
+        self.assertEqual(parse_spy.call_count, 1)
+        self.assertEqual(broken_findings, [])
+
+    def test_exclusive_sql_owners_prefilter_and_forbidden_patterns_equivalence(self):
+        path = "src/api.py"
+        config = GuardConfig(
+            topology={
+                "exclusive_sql_owners": [
+                    {"table": "active_jobs", "owners": ["src/owner.py"]},
+                    {"table": "island", "owners": ["src/owner.py"]},
+                    {"table": "café", "owners": ["src/owner.py"]},
+                ],
+                "forbidden_patterns": [
+                    {
+                        "scope_prefixes": ["src/"],
+                        "literal_or_regex": "bad_one",
+                        "literal": True,
+                    },
+                    {
+                        "scope_prefixes": ["src/"],
+                        "literal_or_regex": r"bad_\d+",
+                        "literal": False,
+                    },
+                ],
+            }
+        )
+        span_reader = topology_configured.sql_spans
+        with patch.object(topology_configured, "sql_spans", wraps=span_reader) as spans:
+            self.assertEqual(
+                check_configured(path, 'query = "SELECT * FROM other_table"\n', None, None, config),
+                [],
+            )
+            # Non-ASCII rule ("café") falls back safely; ASCII-only rules skip sql_spans completely.
+            self.assertEqual(spans.call_count, 1)
+
+        ascii_only_config = GuardConfig(
+            topology={
+                "exclusive_sql_owners": [
+                    {"table": "active_jobs", "owners": ["src/owner.py"]},
+                    {"table": "island", "owners": ["src/owner.py"]},
+                ]
+            }
+        )
+        with patch.object(topology_configured, "sql_spans", wraps=span_reader) as spans:
+            self.assertEqual(
+                check_configured(
+                    path, 'query = "SELECT * FROM other_table"\n', None, None, ascii_only_config
+                ),
+                [],
+            )
+            spans.assert_not_called()
+
+        mixed_text = "\n".join(
+            [
+                'a = "SELECT * FROM Active_Jobs"',
+                'b = "SELECT * FROM ıſland"',
+                'c = "SELECT * FROM İSLAND"',
+                'd = "SELECT * FROM CAFÉ"',
+                '# bad_one bad_2',
+                'x = "bad_one"  # guard-exempt guard.single-source-of-truth: approved fixture',
+                'y = "bad_one bad_42"',
+            ]
+        )
+        findings = check_configured(path, mixed_text, None, None, config)
+        self.assertEqual(
+            [(f.line, f.rule_id, f.message) for f in findings],
+            [
+                (1, "guard.single-source-of-truth", "SQL for 'active_jobs' belongs exclusively to ['src/owner.py']"),
+                (2, "guard.single-source-of-truth", "SQL for 'island' belongs exclusively to ['src/owner.py']"),
+                (3, "guard.single-source-of-truth", "SQL for 'island' belongs exclusively to ['src/owner.py']"),
+                (4, "guard.single-source-of-truth", "SQL for 'café' belongs exclusively to ['src/owner.py']"),
+                (7, "guard.single-source-of-truth", "Forbidden dependency pattern: bad_\\d+"),
+                (7, "guard.single-source-of-truth", "Forbidden dependency pattern: bad_one"),
+            ],
+        )
+        # Touching only comment/exempt/out-of-range lines reports nothing.
+        self.assertEqual(
+            check_configured(path, mixed_text, mixed_text, {5, 6, 99}, config),
+            [],
+        )
+        # Syntax-error Python files mentioning owned tables parse once and report no SQL findings.
+        broken_sql = 'q = "SELECT * FROM active_jobs"\ndef broken(:\n'
+        with patch("ast.parse", wraps=ast.parse) as parse_spy:
+            self.assertEqual(
+                check_configured(path, broken_sql, None, None, ascii_only_config),
+                [],
+            )
+        self.assertEqual(parse_spy.call_count, 1)

@@ -154,17 +154,31 @@ def _js_tokens(text: str) -> Iterator[tuple[str, int]]:
         yield value, start_line
 
 
+_UNSET_AST = object()
+
+
+def parse_python_ast(text: str, path: str = "<unknown>") -> ast.AST | None:
+    """Parse Python source once, returning None on SyntaxError."""
+    try:
+        return ast.parse(text, filename=path)
+    except SyntaxError:
+        return None
+
+
 def extract_imports(
-    path: str, text: str, module_doc_roots: Sequence[str] = GuardConfig.module_doc_roots
+    path: str,
+    text: str,
+    module_doc_roots: Sequence[str] = GuardConfig.module_doc_roots,
+    *,
+    tree: ast.AST | None | object = _UNSET_AST,
 ) -> list[tuple[int, int, str]]:
     """Return (statement start line, end line, specifier), including Python from-import aliases."""
     if path.endswith(".py"):
-        try:
-            tree = ast.parse(text)
-        except SyntaxError:
+        parsed = parse_python_ast(text, path) if tree is _UNSET_AST else tree
+        if not isinstance(parsed, ast.AST):
             return []
         imports = []
-        for node in ast.walk(tree):
+        for node in ast.walk(parsed):
             if isinstance(node, ast.Import):
                 imports.extend(
                     (node.lineno, node.end_lineno or node.lineno, alias.name)

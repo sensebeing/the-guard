@@ -1014,6 +1014,185 @@ class AutoUpdateTests(unittest.TestCase):
                 self.assertEqual(main(["hook", "edit-guard", "--repo-root", str(root_path)]), 0)
             trigger.assert_called_once_with(active_repo_root=root_path.resolve())
 
+    def test_newer_checkout_package_short_circuits_without_subprocesses_and_delegates_when_ahead(
+        self,
+    ) -> None:
+        """Steady-state matching direct_url commit and non-main checkouts spawn 0 git subprocesses."""
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            home, package, _metadata, installed_sha = self._make_checkout(root_path)
+            checkout = home / "the-guard"
+            install = self._make_stale_install(root_path, package)
+            direct_url = install.parent / "the_guard-0.1.0.dist-info/direct_url.json"
+            direct_url.parent.mkdir()
+            direct_url.write_text(
+                json.dumps({"vcs_info": {"vcs": "git", "commit_id": installed_sha.upper()}}),
+                encoding="utf-8",
+            )
+            consumer = root_path / "consumer"
+            subprocess.run(["git", "init", str(consumer)], check=True, capture_output=True)
+            env = {"THE_GUARD_AUTO_UPDATE": "1", "PATH": os.environ["PATH"]}
+
+            with (
+                mock.patch.object(auto_update, "PACKAGE_DIR", install),
+                mock.patch.object(
+                    auto_update.subprocess,
+                    "run",
+                    side_effect=AssertionError("unexpected subprocess.run"),
+                ),
+            ):
+                # 1. Loose refs/heads/main matches installed direct_url commit_id (case-insensitive).
+                self.assertIsNone(
+                    auto_update._newer_checkout_package(
+                        home_dir=home, active_repo_root=consumer, env=env
+                    )
+                )
+
+            # 2. Packed refs still short-circuit with 0 subprocesses.
+            subprocess.run(
+                ["git", "-C", str(checkout), "pack-refs", "--all"],
+                check=True,
+                capture_output=True,
+            )
+            self.assertFalse((checkout / ".git/refs/heads/main").exists())
+            with (
+                mock.patch.object(auto_update, "PACKAGE_DIR", install),
+                mock.patch.object(
+                    auto_update.subprocess,
+                    "run",
+                    side_effect=AssertionError("unexpected subprocess.run"),
+                ),
+            ):
+                self.assertIsNone(
+                    auto_update._newer_checkout_package(
+                        home_dir=home, active_repo_root=consumer, env=env
+                    )
+                )
+
+            # 3. Non-main branch and detached HEAD short-circuit with 0 subprocesses.
+            subprocess.run(
+                ["git", "-C", str(checkout), "checkout", "-b", "topic"],
+                check=True,
+                capture_output=True,
+            )
+            with (
+                mock.patch.object(auto_update, "PACKAGE_DIR", install),
+                mock.patch.object(
+                    auto_update.subprocess,
+                    "run",
+                    side_effect=AssertionError("unexpected subprocess.run"),
+                ),
+            ):
+                self.assertIsNone(
+                    auto_update._newer_checkout_package(
+                        home_dir=home, active_repo_root=consumer, env=env
+                    )
+                )
+            subprocess.run(
+                ["git", "-C", str(checkout), "checkout", "--detach", "HEAD"],
+                check=True,
+                capture_output=True,
+            )
+            with (
+                mock.patch.object(auto_update, "PACKAGE_DIR", install),
+                mock.patch.object(
+                    auto_update.subprocess,
+                    "run",
+                    side_effect=AssertionError("unexpected subprocess.run"),
+                ),
+            ):
+                self.assertIsNone(
+                    auto_update._newer_checkout_package(
+                        home_dir=home, active_repo_root=consumer, env=env
+                    )
+                )
+
+            # 4. Returning to main and advancing with a clean commit still returns checkout & delegates.
+            subprocess.run(
+                ["git", "-C", str(checkout), "checkout", "main"],
+                check=True,
+                capture_output=True,
+            )
+            (package / "new_module.py").write_text("VALUE = 1\n", encoding="utf-8")
+            self._commit_checkout(checkout, "advance checkout")
+            with (
+                mock.patch.object(auto_update, "PACKAGE_DIR", install),
+                mock.patch.object(auto_update, "maybe_trigger_background_auto_update") as trigger,
+            ):
+                self.assertEqual(
+                    auto_update._newer_checkout_package(
+                        home_dir=home, active_repo_root=consumer, env=env
+                    ),
+                    package.resolve(),
+                )
+                self.assertEqual(
+                    auto_update.maybe_delegate_to_checkout(
+                        ["status"], home_dir=home, active_repo_root=consumer, env=env
+                    ),
+                    2,
+                )
+                trigger.assert_not_called()
+
+    def test_dir_url_install_without_vcs_info_short_circuits_when_tree_matches_and_delegates_when_stale(
+        self,
+    ) -> None:
+        """Local dir_info installs (no vcs_info) skip git when synced and still delegate when stale."""
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root).resolve()
+            home, package, metadata, baseline_sha = self._make_checkout(root_path)
+            checkout = home / "the-guard"
+            install = root_path / "tool/lib/python3.12/site-packages/the_guard"
+            shutil.copytree(package, install, ignore=shutil.ignore_patterns("__pycache__"))
+            direct_url = install.parent / "the_guard-0.1.0.dist-info/direct_url.json"
+            direct_url.parent.mkdir()
+            direct_url.write_text(
+                json.dumps({"url": checkout.as_uri(), "dir_info": {}}),
+                encoding="utf-8",
+            )
+            consumer = root_path / "consumer"
+            subprocess.run(["git", "init", str(consumer)], check=True, capture_output=True)
+            env = {"THE_GUARD_AUTO_UPDATE": "1", "PATH": os.environ["PATH"]}
+
+            # 1. Tree matches checkout -> 0 subprocesses, returns None.
+            with (
+                mock.patch.object(auto_update, "PACKAGE_DIR", install),
+                mock.patch.object(
+                    auto_update.subprocess,
+                    "run",
+                    side_effect=AssertionError("unexpected subprocess.run"),
+                ),
+            ):
+                self.assertIsNone(
+                    auto_update._newer_checkout_package(
+                        home_dir=home, active_repo_root=consumer, env=env
+                    )
+                )
+
+            # 2. Checkout advances on main while installed package stays stale -> delegates normally.
+            (package / "new_module.py").write_text("VALUE = 1\n", encoding="utf-8")
+            self._commit_checkout(checkout, "advance checkout")
+            metadata.write_text(
+                json.dumps({"installed_sha": baseline_sha[:7]}),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(auto_update, "PACKAGE_DIR", install),
+                mock.patch.object(auto_update, "maybe_trigger_background_auto_update") as trigger,
+            ):
+                self.assertEqual(
+                    auto_update._newer_checkout_package(
+                        home_dir=home, active_repo_root=consumer, env=env
+                    ),
+                    package.resolve(),
+                )
+                self.assertEqual(
+                    auto_update.maybe_delegate_to_checkout(
+                        ["status"], home_dir=home, active_repo_root=consumer, env=env
+                    ),
+                    2,
+                )
+                trigger.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
