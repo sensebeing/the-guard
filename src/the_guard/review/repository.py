@@ -832,8 +832,9 @@ def contract_change_causes(
     repo_root: Path, scope: ReviewScope, prior_head: str, config: GuardConfig, policy: Policy,
 ) -> tuple[str, ...]:
     modes: dict[str, str] = {}
+    chains: dict[str, tuple[str, ...]] = {}
     touched, _, _ = resolve_scope_modules(
-        repo_root, scope, config, revision=scope.head_sha, snapshot_modes=modes
+        repo_root, scope, config, revision=scope.head_sha, snapshot_modes=modes, symlink_chains=chains,
     )
     applicable = applicable_policy_rules(
         policy, scope, config, touched, repo_root=repo_root, revision=scope.head_sha,
@@ -846,6 +847,7 @@ def contract_change_causes(
             repo_root=repo_root,
             revision=scope.head_sha,
             snapshot_modes=modes,
+            symlink_chains=chains,
         )
         | {rule.details for rule in applicable}
         | {".guard/config.json"}

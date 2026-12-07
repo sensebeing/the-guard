@@ -1178,3 +1178,85 @@ class LargeDiffTests(ArchitectureReviewTestCase):
         )
         self.assertIn("auth header UPSTREAM CONTRACT CHANGE", inc_prompt)
         self.assertNotIn("UNTOUCHED_BILLING_SYMLINK_BODY", inc_prompt)
+
+    def test_multi_module_nested_symlink_boundaries_keep_git_cat_file_constant(self):
+        modules = []
+        for idx in range(8):
+            mod = f"services/mod{idx}"
+            modules.append({
+                "path": mod,
+                "layer": "domain",
+                "role": f"Owner {idx}",
+                "boundary_docs": [f"{mod}/untouched/README.md"],
+            })
+            self.write(f"docs/mod{idx}-untouched.md", f"# Untouched {idx}\n".encode())
+            (self.repo / mod / "untouched").mkdir(parents=True, exist_ok=True)
+            (self.repo / mod / "untouched/README.md").symlink_to(f"../../../docs/mod{idx}-untouched.md")
+            self.write(f"{mod}/live/app.py", b"x = 1\n")
+        self.write(".guard/config.json", json.dumps({"topology": {"modules": modules}}).encode())
+        base = self.commit("seed 8 modules with nested symlink boundaries")
+        _git(self.repo, "branch", "-f", "main", base)
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        _git(self.repo, "switch", "-C", "topic")
+
+        for idx in range(8):
+            self.write(f"services/mod{idx}/live/app.py", b"x = 2\n")
+        head = self.commit("touch all 8 modules without touching nested symlinks")
+        scope = collect_review_scope(self.repo)
+        cfg = load_config(self.repo, revision=head)
+        pol = load_policy(self.repo, revision=head, config=cfg)
+
+        digest_cmds: list[list[str]] = []
+        with (
+            self.record_git(digest_cmds),
+            patch(
+                "the_guard.review.documents.resolve_revision_symlinks",
+                wraps=git_helpers.resolve_revision_symlinks,
+            ) as doc_symlinks,
+            patch(
+                "the_guard.review.session.resolve_revision_symlinks",
+                wraps=git_helpers.resolve_revision_symlinks,
+            ) as sess_symlinks,
+        ):
+            compute_review_contract_digest(pol, cfg, repo_root=self.repo, revision=head, scope=scope)
+        self.assertEqual(doc_symlinks.call_count, 1)
+        self.assertEqual(sess_symlinks.call_count, 0)
+        self.assertLessEqual(len([cmd for cmd in digest_cmds if "cat-file" in cmd]), 3)
+
+        prompt_cmds: list[list[str]] = []
+        with (
+            self.record_git(prompt_cmds),
+            patch(
+                "the_guard.review.documents.resolve_revision_symlinks",
+                wraps=git_helpers.resolve_revision_symlinks,
+            ) as prompt_symlinks,
+        ):
+            prompt = build_review_prompt(self.repo, scope, config=cfg, policy=pol)
+        self.assertLessEqual(prompt_symlinks.call_count, 3)
+        self.assertLessEqual(len([cmd for cmd in prompt_cmds if "cat-file" in cmd]), 4)
+        for idx in range(8):
+            self.assertIn(f"`services/mod{idx}/untouched/README.md`", prompt)
+            self.assertNotIn(f"# Untouched {idx}", prompt)
+
+        run_architecture_review(self.repo, reviewer_fn=lambda _: {
+            "verdict": "GO", "summary": "reviewed 8 modules", "blocking_findings": [],
+        })
+        session = load_review_session(self.repo)
+        assert session is not None
+        self.write("services/mod0/live/app.py", b"x = 3\n")
+        self.commit("round 2 edit in mod0")
+        scope2 = collect_review_scope(self.repo)
+        delta2 = collect_incremental_scope(self.repo, scope2, session)
+        inc_cmds: list[list[str]] = []
+        with (
+            self.record_git(inc_cmds),
+            patch(
+                "the_guard.review.documents.resolve_revision_symlinks",
+                wraps=git_helpers.resolve_revision_symlinks,
+            ) as inc_symlinks,
+        ):
+            build_incremental_review_prompt(
+                self.repo, scope2, session, delta2, receipt_contract_changed=True
+            )
+        self.assertLessEqual(inc_symlinks.call_count, 4)
+        self.assertLessEqual(len([cmd for cmd in inc_cmds if "cat-file" in cmd]), 8)

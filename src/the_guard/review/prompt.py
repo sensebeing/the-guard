@@ -890,6 +890,7 @@ def _snapshot_context(
     declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
     modes: dict[str, str] = {}
     entries: dict[str, tuple[str, str]] = {}
+    chains: dict[str, tuple[str, ...]] = {}
     touched, upstream, downstream = resolve_scope_modules(
         repo_root,
         scope,
@@ -897,6 +898,7 @@ def _snapshot_context(
         revision=scope.head_sha,
         snapshot_modes=modes,
         tree_entries=entries,
+        symlink_chains=chains,
     )
     rendered_topology = dict(config.topology)
     rendered_topology.update(scoped_topology_rules(config.topology, touched))
@@ -916,10 +918,7 @@ def _snapshot_context(
         inline_docs, pointer_docs = scoped_boundary_document_paths(
             declaration,
             scope.changed_files,
-            repo_root=repo_root,
-            revision=scope.head_sha,
-            snapshot_modes=modes,
-            tree_entries=entries,
+            symlink_chains=chains,
         )
         for path in inline_docs:
             boundary_owners.setdefault(path, set()).add(module)
@@ -1287,6 +1286,7 @@ def _render_module_context_delta(
         prior_policy = load_policy(repo_root, revision=prior_head, config=prior_config)
         prior_modes: dict[str, str] = {}
         prior_entries: dict[str, tuple[str, str]] = {}
+        prior_chains: dict[str, tuple[str, ...]] = {}
         prior_touched, _, _ = resolve_scope_modules(
             repo_root,
             previous_scope,
@@ -1294,6 +1294,7 @@ def _render_module_context_delta(
             revision=prior_head,
             snapshot_modes=prior_modes,
             tree_entries=prior_entries,
+            symlink_chains=prior_chains,
         )
         prior_modules = {module["path"]: module for module in prior_config.topology.get("modules", ())}
         common_modules = prior_touched & context.touched
@@ -1302,10 +1303,7 @@ def _render_module_context_delta(
             for path in scoped_boundary_document_paths(
                 prior_modules.get(module, {"path": module}),
                 previous_scope.changed_files,
-                repo_root=repo_root,
-                revision=prior_head,
-                snapshot_modes=prior_modes,
-                tree_entries=prior_entries,
+                symlink_chains=prior_chains,
             )[0]
         }
         current_blueprints = architecture_blueprint_paths(current_config)

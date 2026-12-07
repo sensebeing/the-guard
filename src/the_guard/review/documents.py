@@ -66,12 +66,14 @@ def scoped_boundary_document_paths(
     revision: str | None = None,
     snapshot_modes: dict[str, str] | None = None,
     tree_entries: dict[str, tuple[str, str]] | None = None,
+    symlink_chains: Mapping[str, tuple[str, ...]] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Partition module boundary docs into inline docs and untouched nested sub-package pointers.
 
-    When snapshot context (`repo_root` and `revision`) is provided, symlink-backed nested
-    sub-package boundary docs whose resolved targets or aliases appear in `changed_files`
-    are treated as touched and placed in `inline_docs` (consistent with `_boundary_alias_owners`).
+    When `symlink_chains` (preferred, batched via `resolve_scope_modules`) or snapshot context
+    (`repo_root` and `revision`) is provided, symlink-backed nested sub-package boundary docs
+    whose resolved targets or aliases appear in `changed_files` are placed in `inline_docs`
+    (consistent with `_boundary_alias_owners`).
     """
     all_docs = boundary_document_paths(dict(module))
     if changed_files is None or not changed_files:
@@ -109,8 +111,8 @@ def scoped_boundary_document_paths(
     if not unmatched_nested:
         return inline_docs, set()
 
-    chains: dict[str, tuple[str, ...]] = {}
-    if repo_root is not None and revision:
+    chains: Mapping[str, tuple[str, ...]] = symlink_chains if symlink_chains is not None else {}
+    if symlink_chains is None and repo_root is not None and revision:
         modes = snapshot_modes
         entries = tree_entries
         if modes is None:
@@ -174,18 +176,24 @@ def _boundary_alias_owners(
     modes: dict[str, str],
     *,
     tree_entries: dict[str, tuple[str, str]] | None = None,
+    extra_symlink_paths: Iterable[str] = (),
+    symlink_chains: dict[str, tuple[str, ...]] | None = None,
 ) -> set[str]:
     """Bind modules whose boundary documents or symlink targets are reviewed paths."""
     module_boundaries = {
         module: boundary_document_paths(declaration)
         for module, declaration in declared_modules.items()
     }
-    symlink_paths = [
-        path
-        for boundary_paths in module_boundaries.values()
-        for path in boundary_paths
-        if modes.get(path) == "120000"
-    ]
+    symlink_paths = list(
+        dict.fromkeys(
+            path
+            for path in (
+                *(p for boundary_paths in module_boundaries.values() for p in boundary_paths),
+                *extra_symlink_paths,
+            )
+            if modes.get(path) == "120000"
+        )
+    )
     chains = (
         resolve_revision_symlinks(
             repo_root,
@@ -197,6 +205,8 @@ def _boundary_alias_owners(
         if symlink_paths
         else {}
     )
+    if symlink_chains is not None:
+        symlink_chains.update(chains)
     owners: set[str] = set()
     for module, boundary_paths in module_boundaries.items():
         aliases = set(boundary_paths)
@@ -234,11 +244,13 @@ def resolve_scope_modules(
     revision: str | None = None,
     snapshot_modes: dict[str, str] | None = None,
     tree_entries: dict[str, tuple[str, str]] | None = None,
+    symlink_chains: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[set[str], set[str], set[str]]:
     """Resolve reviewed files onto the touched module set and its one-hop neighbours.
 
-    `snapshot_modes` and `tree_entries` optionally collect the batched document inventory so
-    callers reuse both modes and blob OIDs without repeating `git ls-tree`.
+    `snapshot_modes`, `tree_entries`, and `symlink_chains` optionally collect the batched
+    document inventory and resolved symlink chains so callers reuse modes, blob OIDs, and
+    alias resolutions without repeating `git ls-tree` or `git cat-file`.
     """
     rev = revision or scope.head_sha
     declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
@@ -257,7 +269,14 @@ def resolve_scope_modules(
     modes.update({path: mode for path, (mode, _) in entries.items()})
     touched.update(
         _boundary_alias_owners(
-            repo_root, rev, declared_modules, changed_paths, modes, tree_entries=entries
+            repo_root,
+            rev,
+            declared_modules,
+            changed_paths,
+            modes,
+            tree_entries=entries,
+            extra_symlink_paths=candidates,
+            symlink_chains=symlink_chains,
         )
     )
     upstream, downstream = resolve_module_neighbours(touched, declared_modules)

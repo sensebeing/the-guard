@@ -38,6 +38,7 @@ from .contract import (
 from .documents import (
     _tree_entries,
     architecture_blueprint_paths,
+    boundary_document_paths,
     contract_document_paths,
     existing_document_paths,
     normalize_task_blueprint_anchors,
@@ -452,10 +453,11 @@ def scoped_contract_document_paths(
     revision: str | None = None,
     snapshot_modes: dict[str, str] | None = None,
     tree_entries: dict[str, tuple[str, str]] | None = None,
+    symlink_chains: Mapping[str, tuple[str, ...]] | None = None,
 ) -> set[str]:
     """Return document paths participating in the scoped review contract.
 
-    Always includes the root manifest and touched modules' boundary documents.
+    Always includes the root manifest and touched modules' scoped boundary documents.
     Global architecture blueprints (such as ``ARCHITECTURE.md``) are included
     only when modified by ``scope.changed_files`` (or via their symlink target
     when snapshot context is supplied), so concurrent upstream updates to global
@@ -463,48 +465,53 @@ def scoped_contract_document_paths(
     """
     declared_modules = {m["path"]: m for m in config.topology.get("modules", ())}
     eff_rev = revision or scope.head_sha
+    changed = set(scope.changed_files)
+    blueprint_paths = architecture_blueprint_paths(config)
+    modes = snapshot_modes
+    entries = tree_entries
+    chains: Mapping[str, tuple[str, ...]]
+    if symlink_chains is not None:
+        chains = symlink_chains
+    elif repo_root is not None and eff_rev:
+        all_candidates = set(blueprint_paths)
+        for module in touched:
+            all_candidates.update(
+                boundary_document_paths(declared_modules.get(module, {"path": module}))
+            )
+        if modes is None:
+            fetched = _tree_entries(repo_root, all_candidates, eff_rev)
+            if entries is not None:
+                entries.update(fetched)
+            else:
+                entries = fetched
+            modes = {path: mode for path, (mode, _) in fetched.items()}
+        symlink_paths = [
+            path
+            for path in all_candidates
+            if path not in changed and modes.get(path) == "120000"
+        ]
+        chains = (
+            resolve_revision_symlinks(
+                repo_root,
+                symlink_paths,
+                revision=eff_rev,
+                tree_entries=entries,
+                snapshot_modes=modes,
+            )
+            if symlink_paths
+            else {}
+        )
+    else:
+        chains = {}
+
     paths: set[str] = {config.manifest_file}
     for module in touched:
         inline_docs, _ = scoped_boundary_document_paths(
             declared_modules.get(module, {"path": module}),
             scope.changed_files,
-            repo_root=repo_root,
-            revision=eff_rev,
-            snapshot_modes=snapshot_modes,
-            tree_entries=tree_entries,
+            symlink_chains=chains,
         )
         paths.update(inline_docs)
-    changed = set(scope.changed_files)
-    blueprint_paths = architecture_blueprint_paths(config)
-    modes = snapshot_modes
-    entries = tree_entries
-    if repo_root is not None and modes is None:
-        fetched = _tree_entries(repo_root, blueprint_paths, eff_rev)
-        if entries is not None:
-            entries.update(fetched)
-        else:
-            entries = fetched
-        modes = {path: mode for path, (mode, _) in fetched.items()}
-    symlink_blueprints = (
-        [
-            path
-            for path in blueprint_paths
-            if path not in changed and modes is not None and modes.get(path) == "120000"
-        ]
-        if repo_root is not None and eff_rev
-        else []
-    )
-    chains = (
-        resolve_revision_symlinks(
-            repo_root,
-            symlink_blueprints,
-            revision=eff_rev,
-            tree_entries=entries,
-            snapshot_modes=modes,
-        )
-        if symlink_blueprints and repo_root is not None
-        else {}
-    )
     for path in blueprint_paths:
         if path in changed or (path in chains and set(chains[path]) & changed):
             paths.add(path)
@@ -593,6 +600,7 @@ def _scoped_contract_payload(
     eff_rev = revision or scope.head_sha
     modes: dict[str, str] = {}
     entries: dict[str, tuple[str, str]] = {}
+    chains: dict[str, tuple[str, ...]] = {}
     touched, upstream, downstream = resolve_scope_modules(
         repo_root,
         scope,
@@ -600,6 +608,7 @@ def _scoped_contract_payload(
         revision=eff_rev,
         snapshot_modes=modes,
         tree_entries=entries,
+        symlink_chains=chains,
     )
     paths = scoped_contract_document_paths(
         config,
@@ -609,6 +618,7 @@ def _scoped_contract_payload(
         revision=eff_rev,
         snapshot_modes=modes,
         tree_entries=entries,
+        symlink_chains=chains,
     )
     documents = _snapshot_document_bodies(
         repo_root, paths, eff_rev, snapshot_modes=modes, tree_entries=entries
