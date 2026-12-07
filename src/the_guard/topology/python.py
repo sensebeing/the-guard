@@ -8,6 +8,7 @@ import ast
 from typing import Iterable, Sequence
 
 from ..finding import Finding
+from .imports import _UNSET_AST, parse_python_ast
 from .rules import (
     BATCH_OR_INFRA_CALL_MARKERS,
     FOR_UPDATE_SQL_RE,
@@ -28,10 +29,14 @@ def _check_python_file(
     base_text: str | None,
     changed_lines: set[int] | None,
     exempt_tag: str = "guard-exempt",
+    *,
+    tree: ast.AST | None | object = _UNSET_AST,
 ) -> list[Finding]:
     findings: list[Finding] = []
     lines = text.splitlines()
-    current_ast_findings = _collect_python_ast_findings(path, text, lines, exempt_tag)
+    current_ast_findings = _collect_python_ast_findings(
+        path, text, lines, exempt_tag, tree=tree
+    )
     if not current_ast_findings:
         return findings
 
@@ -65,14 +70,15 @@ def _collect_python_ast_findings(
     text: str,
     lines: list[str],
     exempt_tag: str = "guard-exempt",
+    *,
+    tree: ast.AST | None | object = _UNSET_AST,
 ) -> list[tuple[Finding, tuple[str, str, str], tuple[int, int]]]:
-    try:
-        tree = ast.parse(text, filename=path)
-    except SyntaxError:
+    parsed = parse_python_ast(text, path) if tree is _UNSET_AST else tree
+    if not isinstance(parsed, ast.AST):
         return []
 
     results: list[tuple[Finding, tuple[str, str, str], tuple[int, int]]] = []
-    for func in _iter_functions(tree):
+    for func in _iter_functions(parsed):
         func_start = getattr(func, "lineno", 1)
         func_end = getattr(func, "end_lineno", func_start)
         span = (func_start, func_end)
