@@ -287,9 +287,9 @@ def isolated_codex_home(
                     parsed_cfg = tomllib.loads(raw_cfg)
                 except tomllib.TOMLDecodeError as exc:
                     raise RuntimeError(f"Invalid Codex configuration at {src_cfg_path}: {exc}") from exc
-            lines = ["check_for_update_on_startup = false"]
+            lines = ["check_for_update_on_startup = false", 'approval_policy = "never"']
             for key in CODEX_ROUTING_CONFIG_KEYS:
-                if key == "model_providers" or key not in parsed_cfg:
+                if key in {"model_providers", "approval_policy"} or key not in parsed_cfg:
                     continue
                 value = parsed_cfg[key]
                 if key in CODEX_RELATIVE_PATH_CONFIG_KEYS and isinstance(value, str) and value.strip():

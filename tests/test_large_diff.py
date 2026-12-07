@@ -18,9 +18,15 @@ from the_guard.review.documents import (
     changed_document_paths,
     resolve_task_design_blueprints,
     resolved_document_paths,
+    scoped_boundary_document_paths,
 )
 from the_guard.review.prompt import (
-    _DocumentBudget, _render_scope_manifest_section, build_incremental_review_prompt, build_review_prompt,
+    _DocumentBudget,
+    _group_entries_into_batches,
+    _render_bounded_diff_section,
+    _render_scope_manifest_section,
+    build_incremental_review_prompt,
+    build_review_prompt,
 )
 from the_guard.review.engine import run_architecture_review
 from the_guard.review.repository import (
@@ -30,11 +36,13 @@ from the_guard.review.repository import (
     collect_incremental_scope,
     load_review_session,
     load_valid_receipt,
+    resolve_or_carry_forward_receipt,
 )
 from the_guard.review.session import (
     ReviewSessionState,
     _snapshot_document_bodies,
     compute_review_contract_digest,
+    scoped_contract_document_paths,
 )
 from the_guard.topology import check_contract_drift, run_topology_guard
 from the_guard.topology.imports import extract_imports
@@ -919,7 +927,7 @@ class LargeDiffTests(ArchitectureReviewTestCase):
             {"path": "services/retired_mod", "dependencies": [], "retired": True},
         )
 
-        # Case 2: .guard/config.json modified -> retain complete declarations for all modules.
+        # Case 2: .guard/config.json modified -> STILL projects topology and adds diff-instead-of-dump guidance.
         topology["modules"][0]["role"] = "Touched domain owner v2"
         self.write(".guard/config.json", json.dumps({"topology": topology}).encode())
         self.commit("update config")
@@ -929,7 +937,326 @@ class LargeDiffTests(ArchitectureReviewTestCase):
             topo_full_section[topo_full_section.index("{"):]
         )
         by_path_full = {m["path"]: m for m in rendered_full["modules"]}
-        self.assertEqual(by_path_full["services/unrelated"]["role"], unrelated_prose)
-        self.assertEqual(by_path_full["services/unrelated"]["boundary_docs"], ["docs/unrelated.md"])
-        self.assertEqual(by_path_full["services/retired_mod"]["role"], retired_prose)
-        self.assertNotIn("other modules keep compact structural fields", topo_full_section)
+        self.assertEqual(by_path_full["services/touched"]["role"], "Touched domain owner v2")
+        self.assertNotIn("UNRELATED_PROSE_MARKER", prompt_full)
+        self.assertNotIn("RETIRED_PROSE_MARKER", prompt_full)
+        self.assertEqual(
+            by_path_full["services/unrelated"],
+            {"path": "services/unrelated", "layer": "domain", "dependencies": ["services/upstream"]},
+        )
+        self.assertEqual(
+            by_path_full["services/retired_mod"],
+            {"path": "services/retired_mod", "dependencies": [], "retired": True},
+        )
+        self.assertIn("Do NOT dump full `.guard/config.json` or full `ARCHITECTURE.md`", topo_full_section)
+        self.assertIn(
+            "Note: .guard/config.json changed in this branch; inspect its diff directly via the batch diff rather than dumping the entire file.",
+            topo_full_section,
+        )
+
+    def test_scoped_boundary_docs_inline_only_touched_subpackages_and_keep_digest_symmetric(self):
+        module_decl = {
+            "path": "services/_shared",
+            "layer": "foundation",
+            "role": "Shared helpers",
+            "boundary_docs": [
+                "services/_shared/README.md",
+                "services/_shared/docs/README.md",
+                "services/_shared/auth/README.md",
+                "services/_shared/auth/CLAUDE.md",
+                "services/_shared/billing/README.md",
+                "services/_shared/payments/AGENTS.md",
+                "services/_shared/payments/guide.md",
+                "docs/shared-contract.md",
+            ],
+        }
+        inline_docs, pointer_docs = scoped_boundary_document_paths(
+            module_decl, ["services/_shared/auth/tokens.py"]
+        )
+        self.assertIn("services/_shared/README.md", inline_docs)
+        self.assertIn("services/_shared/docs/README.md", inline_docs)
+        self.assertIn("services/_shared/auth/README.md", inline_docs)
+        self.assertIn("services/_shared/auth/CLAUDE.md", inline_docs)
+        self.assertIn("services/_shared/payments/guide.md", inline_docs)
+        self.assertIn("docs/shared-contract.md", inline_docs)
+        self.assertEqual(
+            pointer_docs,
+            {"services/_shared/billing/README.md", "services/_shared/payments/AGENTS.md"},
+        )
+
+        # End-to-end prompt loading + contract_digest symmetry + incremental delta scoping.
+        self.write(".guard/config.json", json.dumps({"topology": {"modules": [module_decl]}}).encode())
+        self.write("services/_shared/README.md", b"# Root Shared\nROOT_SHARED_BODY\n")
+        self.write("services/_shared/docs/README.md", b"# Shared Docs\nDOCS_SUBFOLDER_BODY\n")
+        self.write("services/_shared/auth/README.md", b"# Auth Subpkg\nAUTH_SUBPKG_BODY\n")
+        self.write("services/_shared/auth/CLAUDE.md", b"# Auth Claude\nAUTH_CLAUDE_BODY\n")
+        self.write("services/_shared/billing/README.md", b"# Billing Subpkg\nBILLING_SUBPKG_BODY\n")
+        self.write("services/_shared/payments/AGENTS.md", b"# Payments Subpkg\nPAYMENTS_SUBPKG_BODY\n")
+        self.write("services/_shared/payments/guide.md", b"# Payments Guide\nPAYMENTS_GUIDE_BODY\n")
+        self.write("docs/shared-contract.md", b"# External Ref\nEXTERNAL_REF_BODY\n")
+        self.write("services/_shared/auth/tokens.py", b"v = 1\n")
+        self.write("services/_shared/billing/invoice.py", b"v = 1\n")
+        base = self.commit("seed shared multi-subpackage module")
+        _git(self.repo, "branch", "-f", "main", base)
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        _git(self.repo, "switch", "-C", "topic")
+
+        self.write("services/_shared/auth/tokens.py", b"v = 2\n")
+        head1 = self.commit("touch auth subpackage only")
+        scope1 = collect_review_scope(self.repo)
+        cfg1 = load_config(self.repo, revision=head1)
+        pol1 = load_policy(self.repo, revision=head1, config=cfg1)
+        digest1 = compute_review_contract_digest(pol1, cfg1, repo_root=self.repo, revision=head1, scope=scope1)
+        prompt1 = build_review_prompt(self.repo, scope1)
+        self.assertIn("ROOT_SHARED_BODY", prompt1)
+        self.assertIn("DOCS_SUBFOLDER_BODY", prompt1)
+        self.assertIn("AUTH_SUBPKG_BODY", prompt1)
+        self.assertIn("AUTH_CLAUDE_BODY", prompt1)
+        self.assertIn("PAYMENTS_GUIDE_BODY", prompt1)
+        self.assertIn("EXTERNAL_REF_BODY", prompt1)
+        self.assertNotIn("BILLING_SUBPKG_BODY", prompt1)
+        self.assertNotIn("PAYMENTS_SUBPKG_BODY", prompt1)
+        self.assertIn(
+            f"Untouched nested sub-package boundary docs (read on demand with `git show {head1}:<path>`):",
+            prompt1,
+        )
+        self.assertIn("`services/_shared/billing/README.md`", prompt1)
+        self.assertIn("`services/_shared/payments/AGENTS.md`", prompt1)
+
+        # Editing an untouched sibling sub-package README upstream does NOT change contract_digest.
+        _git(self.repo, "switch", "main")
+        self.write("services/_shared/billing/README.md", b"# Billing Subpkg v2\nBILLING_UPDATED\n")
+        main2 = self.commit("upstream edits untouched billing subpkg readme")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", main2)
+        _git(self.repo, "switch", "topic")
+        _git(self.repo, "rebase", "main")
+        scope2 = collect_review_scope(self.repo)
+        cfg2 = load_config(self.repo, revision=scope2.head_sha)
+        pol2 = load_policy(self.repo, revision=scope2.head_sha, config=cfg2)
+        digest2 = compute_review_contract_digest(pol2, cfg2, repo_root=self.repo, revision=scope2.head_sha, scope=scope2)
+        self.assertEqual(digest2, digest1)
+
+        # Editing the touched auth sub-package README upstream DOES change contract_digest.
+        _git(self.repo, "switch", "main")
+        self.write("services/_shared/auth/README.md", b"# Auth Subpkg v2\nAUTH_UPDATED\n")
+        main3 = self.commit("upstream edits touched auth subpkg readme")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", main3)
+        _git(self.repo, "switch", "topic")
+        _git(self.repo, "rebase", "main")
+        scope3 = collect_review_scope(self.repo)
+        cfg3 = load_config(self.repo, revision=scope3.head_sha)
+        pol3 = load_policy(self.repo, revision=scope3.head_sha, config=cfg3)
+        digest3 = compute_review_contract_digest(pol3, cfg3, repo_root=self.repo, revision=scope3.head_sha, scope=scope3)
+        self.assertNotEqual(digest3, digest1)
+
+        # Incremental round touching billing injects billing/README.md without dumping untouched payments/AGENTS.md.
+        run_architecture_review(self.repo, reviewer_fn=lambda _: {
+            "verdict": "GO", "summary": "ok", "blocking_findings": [],
+        })
+        session = load_review_session(self.repo)
+        assert session is not None
+        self.write("services/_shared/billing/invoice.py", b"v = 2\n")
+        self.commit("touch billing subpackage in round 2")
+        scope4 = collect_review_scope(self.repo)
+        delta4 = collect_incremental_scope(self.repo, scope4, session)
+        inc_prompt = build_incremental_review_prompt(self.repo, scope4, session, delta4)
+        self.assertIn("BILLING_UPDATED", inc_prompt)
+        self.assertNotIn("PAYMENTS_SUBPKG_BODY", inc_prompt)
+
+    def test_bounded_diff_excludes_inlined_files_from_batch_plan_and_coarser_batching_reduces_count(self):
+        base = _git(self.repo, "rev-parse", "HEAD")
+        self.write("services/a/first.py", ("a = " + "'x' * 50\n" * 12).encode())
+        self.write("services/a/second.py", ("b = " + "'y' * 50\n" * 28).encode())
+        self.write("services/a/third.py", ("c = " + "'z' * 50\n" * 28).encode())
+        head = self.commit("three files for bounded diff")
+        paths = ("services/a/first.py", "services/a/second.py", "services/a/third.py")
+
+        rendered = _render_bounded_diff_section(
+            self.repo, base, head, title="Delta", max_chars=500, paths=paths
+        )
+        batch_plan = rendered.split("### Session Batch Read Plan\n", 1)[1].split("\n```diff\n", 1)[0]
+        self.assertNotIn("services/a/first.py", batch_plan)
+        self.assertIn("services/a/second.py", batch_plan)
+        self.assertIn("services/a/third.py", batch_plan)
+        self.assertIn("do NOT re-read these already-inlined file(s) via `git diff`", rendered)
+
+        all_inlined = _render_scope_manifest_section(
+            self.repo, base, head, title="Delta", paths=paths, batch_paths=()
+        )
+        self.assertIn("services/a/first.py", all_inlined)
+        self.assertIn("All changed files are inlined in full below", all_inlined)
+        self.assertNotIn("Batch 1/", all_inlined)
+
+        # Coarser batching defaults (max_files=20, max_lines=1800, max_batches=8) collapse 30 small files into <= 2 batches.
+        synthetic_entries = [(50, 10, f"services/mod/file_{i:02d}.py", 0) for i in range(30)]
+        batches = _group_entries_into_batches(
+            synthetic_entries, command_prefix="git -C /repo diff a..b --"
+        )
+        self.assertLessEqual(len(batches), 2)
+
+    def test_scoped_boundary_external_symlink_target_edit_invalidates_rebased_carry_forward(self):
+        module_decl = {
+            "path": "services/_shared",
+            "layer": "foundation",
+            "role": "Shared helpers",
+            "boundary_docs": [
+                "services/_shared/auth/README.md",
+                "services/_shared/billing/README.md",
+            ],
+        }
+        filler = "\n".join(f"rule line {i}" for i in range(25))
+        initial_auth = f"auth header v1\n{filler}\nauth footer v1\n"
+        self.write(".guard/config.json", json.dumps({"topology": {"modules": [module_decl]}}).encode())
+        self.write("docs/auth-owner.md", initial_auth.encode())
+        self.write("docs/billing-owner.md", b"# Billing Owner\nUNTOUCHED_BILLING_SYMLINK_BODY\n")
+        (self.repo / "services/_shared/auth").mkdir(parents=True, exist_ok=True)
+        (self.repo / "services/_shared/billing").mkdir(parents=True, exist_ok=True)
+        (self.repo / "services/_shared/auth/README.md").symlink_to("../../../docs/auth-owner.md")
+        (self.repo / "services/_shared/billing/README.md").symlink_to("../../../docs/billing-owner.md")
+        base = self.commit("seed external symlink subpackage boundaries")
+        _git(self.repo, "branch", "-f", "main", base)
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        _git(self.repo, "switch", "-C", "topic")
+
+        # Branch edits ONLY the external symlink target docs/auth-owner.md (footer).
+        branch_auth = f"auth header v1\n{filler}\nauth footer branch edit\n"
+        self.write("docs/auth-owner.md", branch_auth.encode())
+        head1 = self.commit("edit external symlink target footer")
+        scope1 = collect_review_scope(self.repo)
+        cfg1 = load_config(self.repo, revision=head1)
+        pol1 = load_policy(self.repo, revision=head1, config=cfg1)
+
+        scoped_docs = scoped_contract_document_paths(
+            cfg1, scope1, {"services/_shared"}, repo_root=self.repo, revision=head1
+        )
+        self.assertIn("services/_shared/auth/README.md", scoped_docs)
+        self.assertNotIn("services/_shared/billing/README.md", scoped_docs)
+
+        prompt1 = build_review_prompt(self.repo, scope1)
+        self.assertIn("auth footer branch edit", prompt1)
+        self.assertNotIn("UNTOUCHED_BILLING_SYMLINK_BODY", prompt1)
+        self.assertIn("`services/_shared/billing/README.md`", prompt1)
+
+        digest1 = compute_review_contract_digest(pol1, cfg1, repo_root=self.repo, revision=head1, scope=scope1)
+        first = run_architecture_review(self.repo, reviewer_fn=lambda _: {
+            "verdict": "GO", "summary": "reviewed external symlink boundary", "blocking_findings": [],
+        })
+        self.assertEqual(first.verdict, "GO")
+        session = load_review_session(self.repo)
+        assert session is not None
+
+        # Upstream main edits the remaining contract text (header) of docs/auth-owner.md,
+        # and topic rebases cleanly keeping the exact same branch patch_digest.
+        _git(self.repo, "switch", "main")
+        upstream_auth = f"auth header UPSTREAM CONTRACT CHANGE\n{filler}\nauth footer v1\n"
+        self.write("docs/auth-owner.md", upstream_auth.encode())
+        main2 = self.commit("upstream edits external symlink target header")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", main2)
+        _git(self.repo, "switch", "topic")
+        _git(self.repo, "rebase", "main")
+
+        scope2 = collect_review_scope(self.repo)
+        self.assertEqual(scope2.patch_digest, scope1.patch_digest)
+        cfg2 = load_config(self.repo, revision=scope2.head_sha)
+        pol2 = load_policy(self.repo, revision=scope2.head_sha, config=cfg2)
+        digest2 = compute_review_contract_digest(pol2, cfg2, repo_root=self.repo, revision=scope2.head_sha, scope=scope2)
+        self.assertNotEqual(digest2, digest1)
+        self.assertIsNone(
+            resolve_or_carry_forward_receipt(self.repo, scope2, persist=False, config=cfg2, policy=pol2)
+        )
+
+        # Incremental boundary refresh delivers the upstream contract change diff for the symlinked doc.
+        inc_prompt = build_incremental_review_prompt(
+            self.repo,
+            scope2,
+            session,
+            None,
+            receipt_contract_changed=True,
+            same_branch_patch=True,
+            policy=pol2,
+            config=cfg2,
+        )
+        self.assertIn("auth header UPSTREAM CONTRACT CHANGE", inc_prompt)
+        self.assertNotIn("UNTOUCHED_BILLING_SYMLINK_BODY", inc_prompt)
+
+    def test_multi_module_nested_symlink_boundaries_keep_git_cat_file_constant(self):
+        modules = []
+        for idx in range(8):
+            mod = f"services/mod{idx}"
+            modules.append({
+                "path": mod,
+                "layer": "domain",
+                "role": f"Owner {idx}",
+                "boundary_docs": [f"{mod}/untouched/README.md"],
+            })
+            self.write(f"docs/mod{idx}-untouched.md", f"# Untouched {idx}\n".encode())
+            (self.repo / mod / "untouched").mkdir(parents=True, exist_ok=True)
+            (self.repo / mod / "untouched/README.md").symlink_to(f"../../../docs/mod{idx}-untouched.md")
+            self.write(f"{mod}/live/app.py", b"x = 1\n")
+        self.write(".guard/config.json", json.dumps({"topology": {"modules": modules}}).encode())
+        base = self.commit("seed 8 modules with nested symlink boundaries")
+        _git(self.repo, "branch", "-f", "main", base)
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        _git(self.repo, "switch", "-C", "topic")
+
+        for idx in range(8):
+            self.write(f"services/mod{idx}/live/app.py", b"x = 2\n")
+        head = self.commit("touch all 8 modules without touching nested symlinks")
+        scope = collect_review_scope(self.repo)
+        cfg = load_config(self.repo, revision=head)
+        pol = load_policy(self.repo, revision=head, config=cfg)
+
+        digest_cmds: list[list[str]] = []
+        with (
+            self.record_git(digest_cmds),
+            patch(
+                "the_guard.review.documents.resolve_revision_symlinks",
+                wraps=git_helpers.resolve_revision_symlinks,
+            ) as doc_symlinks,
+            patch(
+                "the_guard.review.session.resolve_revision_symlinks",
+                wraps=git_helpers.resolve_revision_symlinks,
+            ) as sess_symlinks,
+        ):
+            compute_review_contract_digest(pol, cfg, repo_root=self.repo, revision=head, scope=scope)
+        self.assertEqual(doc_symlinks.call_count, 1)
+        self.assertEqual(sess_symlinks.call_count, 0)
+        self.assertLessEqual(len([cmd for cmd in digest_cmds if "cat-file" in cmd]), 3)
+
+        prompt_cmds: list[list[str]] = []
+        with (
+            self.record_git(prompt_cmds),
+            patch(
+                "the_guard.review.documents.resolve_revision_symlinks",
+                wraps=git_helpers.resolve_revision_symlinks,
+            ) as prompt_symlinks,
+        ):
+            prompt = build_review_prompt(self.repo, scope, config=cfg, policy=pol)
+        self.assertLessEqual(prompt_symlinks.call_count, 3)
+        self.assertLessEqual(len([cmd for cmd in prompt_cmds if "cat-file" in cmd]), 4)
+        for idx in range(8):
+            self.assertIn(f"`services/mod{idx}/untouched/README.md`", prompt)
+            self.assertNotIn(f"# Untouched {idx}", prompt)
+
+        run_architecture_review(self.repo, reviewer_fn=lambda _: {
+            "verdict": "GO", "summary": "reviewed 8 modules", "blocking_findings": [],
+        })
+        session = load_review_session(self.repo)
+        assert session is not None
+        self.write("services/mod0/live/app.py", b"x = 3\n")
+        self.commit("round 2 edit in mod0")
+        scope2 = collect_review_scope(self.repo)
+        delta2 = collect_incremental_scope(self.repo, scope2, session)
+        inc_cmds: list[list[str]] = []
+        with (
+            self.record_git(inc_cmds),
+            patch(
+                "the_guard.review.documents.resolve_revision_symlinks",
+                wraps=git_helpers.resolve_revision_symlinks,
+            ) as inc_symlinks,
+        ):
+            build_incremental_review_prompt(
+                self.repo, scope2, session, delta2, receipt_contract_changed=True
+            )
+        self.assertLessEqual(inc_symlinks.call_count, 4)
+        self.assertLessEqual(len([cmd for cmd in inc_cmds if "cat-file" in cmd]), 8)

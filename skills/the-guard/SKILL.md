@@ -64,9 +64,10 @@ homes clear `tmp/` while retaining sessions.
    `guard check --file <path>` for focused feedback. Use the repository's actual base when it
    differs from `origin/main`. Fix policy and topology regressions before requesting review.
 3. **Commit and review.** Commit the intended changes on the topic branch, then run
-   `guard review` (optionally `--base <ref>` / `--main-branch <ref>`) for an independent pre-merge
-   architecture review of committed snapshots. All `guard review` subcommands (`run`, `check-push`,
-   `probe`, `publish-github`) accept `--base` as an alias for `--main-branch`.
+   `guard review` (omit `--base` to use the configured default, or pass `--base origin/<main>`
+   rather than a potentially stale local `--base main`) for an independent pre-merge architecture
+   review of committed snapshots. All `guard review` subcommands (`run`, `check-push`, `probe`,
+   `publish-github`) accept `--base` as an alias for `--main-branch`.
    A clean static check or successful `guard probe` is not an independent review receipt.
 4. **Resolve or rebut.** Fix blocking findings at the architectural root cause across the affected
    pattern, preserving real safety boundaries. Commit fixes and rerun plain `guard review`; the prior
@@ -76,14 +77,19 @@ homes clear `tmp/` while retaining sessions.
    evidence with `guard review --note "<file:line and owner contract evidence>"` instead of changing
    correct code merely to appease a reviewer. A rebuttal requests reassessment; it does not bypass
    review.
-5. **Verify integration readiness.** After a `GO` result, run `guard check-push` (or
-   `guard check-push --json` / `guard review check-push --base <ref> --json` for structured
-   `status`/`provider`/`digest`/`detail` output) before integrating into `main`. If the committed
-   patch changes, obtain matching review evidence again. A local receipt establishes review
-   readiness, not permission to merge, push, or publish; follow the user's authorization and
-   repository integration process. When upgrading `the-guard` itself across a contract or CLI release,
-   run `guard self-update` and synchronize downstream pinned `the-guard` revisions (such as
-   `tools/alter-ci/pyproject.toml`, `Dockerfile`, and `uv.lock`) to prevent runtime version drift.
+5. **Verify integration readiness.** After `guard review` returns `GO` on the target commit, if
+   the repository lands via a guarded landing command (such as `scripts/git-land.py`) or native
+   `pre-push` hook that already enforces `guard check-push`, proceed directly to landing without
+   running a redundant standalone `guard check-push`. Run standalone `guard check-push` (or
+   `guard check-push --json` / `guard review check-push --base origin/<main> --json` for structured
+   `status`/`provider`/`digest`/`detail` output; omit `--base` or pass `--base origin/<main>`
+   instead of a potentially stale local `--base main`) when verifying readiness before a direct
+   push or checking receipt carry-forward after a rebase/merge without invoking a reviewer. If the
+   committed patch changes, obtain matching review evidence again. A local receipt establishes
+   review readiness, not permission to merge, push, or publish; follow the user's authorization
+   and repository integration process. When upgrading `the-guard` itself across a contract or CLI
+   release, run `guard self-update` and synchronize downstream pinned `the-guard` revisions (such
+   as `tools/alter-ci/pyproject.toml`, `Dockerfile`, and `uv.lock`) to prevent runtime version drift.
 
 ## Continuous boundary governance
 
@@ -142,9 +148,10 @@ branch remain gated by the local `GO` receipt check.
 ## Report the evidence
 
 Report the checked scope, static result, committed revision, independent review verdict, and
-`guard check-push` result separately. If a provider is unavailable or a command fails, report the
-blocker without claiming a `GO` receipt. Preserve existing instructions and hooks; a local receipt
-or `pre-push` hook is not server-side branch protection.
+push/landing verification (`guard check-push` or guarded landing gate) result separately. If a
+provider is unavailable or a command fails, report the blocker without claiming a `GO` receipt.
+Preserve existing instructions and hooks; a local receipt or `pre-push` hook is not server-side
+branch protection.
 
 See the [workflow](../../README.md#workflow) and [CLI reference](../../README.md#topology-checks-and-cli-reference)
 for command options, exit codes, and configuration.

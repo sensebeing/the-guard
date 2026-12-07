@@ -145,6 +145,62 @@ def _ordered_review_sessions(repo_root: Path) -> list[ReviewSessionState]:
     return [current, *(s for s in retained if (s.worktree_path, s.branch) != current_key)]
 
 
+def _find_matching_prior_session(
+    repo_root: Path, scope: ReviewScope, branch: str
+) -> ReviewSessionState | None:
+    """Locate a compatible prior session when exact (worktree, branch) lookup misses."""
+    sessions = _ordered_review_sessions(repo_root)
+    if not sessions:
+        return None
+    for session in sessions:
+        if session.last_patch_digest == scope.patch_digest and (
+            session.merge_base == scope.merge_base
+            or _is_ancestor(repo_root, session.merge_base, scope.merge_base)
+        ):
+            return session
+    if branch == "HEAD":
+        resolved_root = repo_root.resolve()
+        for session in sessions:
+            try:
+                session_root = Path(session.worktree_path).resolve()
+            except OSError:
+                continue
+            if session_root != resolved_root:
+                continue
+            if not (
+                session.merge_base == scope.merge_base
+                or _is_ancestor(repo_root, session.merge_base, scope.merge_base)
+            ):
+                continue
+            if _session_landed_in_merge_base(repo_root, scope, session, owner_key=None):
+                continue
+            scope_submodules = {sub.path for sub in scope.submodule_changes}
+            if (
+                set(session.last_submodule_shas) & scope_submodules
+                or _branch_change_overlaps_scope(repo_root, scope, session)
+            ):
+                return session
+    return None
+
+
+def local_branch_behind_origin(repo_root: Path, ref: str) -> str | None:
+    """Return local branch name if `refs/heads/<name>` is strictly behind `refs/remotes/origin/<name>`."""
+    branch_name = ref.removeprefix("refs/heads/")
+    if not branch_name:
+        return None
+    local_sha = _git_text(
+        repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}^{{commit}}", check=False
+    )
+    if not local_sha:
+        return None
+    remote_sha = _git_text(
+        repo_root, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch_name}^{{commit}}", check=False
+    )
+    if not remote_sha or local_sha == remote_sha:
+        return None
+    return branch_name if _is_ancestor(repo_root, local_sha, remote_sha) else None
+
+
 def review_logs_dir(repo_root: Path, env: dict[str, str] | None = None) -> Path:
     return _resolve_logs_dir(git_common_dir(repo_root), env)
 
@@ -776,8 +832,9 @@ def contract_change_causes(
     repo_root: Path, scope: ReviewScope, prior_head: str, config: GuardConfig, policy: Policy,
 ) -> tuple[str, ...]:
     modes: dict[str, str] = {}
+    chains: dict[str, tuple[str, ...]] = {}
     touched, _, _ = resolve_scope_modules(
-        repo_root, scope, config, revision=scope.head_sha, snapshot_modes=modes
+        repo_root, scope, config, revision=scope.head_sha, snapshot_modes=modes, symlink_chains=chains,
     )
     applicable = applicable_policy_rules(
         policy, scope, config, touched, repo_root=repo_root, revision=scope.head_sha,
@@ -790,6 +847,7 @@ def contract_change_causes(
             repo_root=repo_root,
             revision=scope.head_sha,
             snapshot_modes=modes,
+            symlink_chains=chains,
         )
         | {rule.details for rule in applicable}
         | {".guard/config.json"}
