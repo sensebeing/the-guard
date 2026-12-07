@@ -1537,6 +1537,8 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             self.assertIn("remote_plugin", cmd)
             self.assertIn("hooks", cmd)
             self.assertIn("check_for_update_on_startup=false", cmd)
+            approval_index = cmd.index('approval_policy="never"')
+            self.assertEqual(cmd[approval_index - 1], "-c")
             self.assertNotIn("--ephemeral", cmd)
             self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6-astra")
             effort_index = cmd.index('model_reasoning_effort="high"')
@@ -2032,6 +2034,7 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             (src_home / "marketplaces").mkdir()
             (src_home / "config.toml").write_text(
                 'model = "gpt-test"\n'
+                'approval_policy = "on-request"\n'
                 'model_catalog_json = "catalog.json"\n'
                 'openai_base_url = "https://example.invalid"\n'
                 '[model_providers.magpie]\n'
@@ -2090,6 +2093,7 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
                 {str((tmp / "worktree").resolve()): {"trust_level": "trusted"}},
             )
             self.assertFalse(rendered["check_for_update_on_startup"])
+            self.assertEqual(rendered["approval_policy"], "never")
             self.assertTrue(all(rendered["features"][feature] is False for feature in CODEX_DISABLED_FEATURES))
             self.assertIn("multi_agent", CODEX_DISABLED_FEATURES)
             auth_inode = (target / "auth.json").lstat().st_ino
@@ -3708,3 +3712,53 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             self.assertEqual(static_payload["detail"], "Deterministic check failed.")
             self.assertTrue(static_payload["findings"])
             self.assertEqual(static_payload["findings"][0]["rule_id"], "guard.single-source-of-truth")
+
+    def test_review_cli_warns_when_explicit_local_base_is_behind_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._init_repo(Path(td))
+            base = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "branch", "-f", "main", base)
+            _git(repo, "update-ref", "refs/remotes/origin/main", base)
+            _git(repo, "switch", "-C", "topic")
+
+            # Advance origin/main ahead of local main.
+            _git(repo, "checkout", "--detach", base)
+            (repo / "README.md").write_text("# upstream advance\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "advance origin/main")
+            origin_head = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "update-ref", "refs/remotes/origin/main", origin_head)
+
+            _git(repo, "switch", "topic")
+            (repo / "README.md").write_text("# topic exempt change\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "topic change")
+
+            # Explicit `--base main` emits a stderr warning without overriding main_branch.
+            recorded: list[str] = []
+            with patch(
+                "the_guard.review.cli.collect_review_scope",
+                wraps=collect_review_scope,
+            ) as wrapped_scope:
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = review_main(
+                        ["check-push", "--repo-root", str(repo), "--base", "main", "--json"],
+                        _from_root_cli=True,
+                    )
+                self.assertEqual(code, 0)
+                self.assertIn("local branch 'main' is behind 'origin/main'", stderr.getvalue())
+                self.assertIn("--base origin/main", stderr.getvalue())
+                recorded.append(wrapped_scope.call_args.kwargs["main_branch"])
+            self.assertEqual(recorded, ["main"])
+
+            # Omitting `--base` or passing `--base origin/main` emits no warning.
+            for extra_args in ([], ["--base", "origin/main"]):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = review_main(
+                        ["check-push", "--repo-root", str(repo), *extra_args, "--json"],
+                        _from_root_cli=True,
+                    )
+                self.assertEqual(code, 0)
+                self.assertEqual(stderr.getvalue(), "")

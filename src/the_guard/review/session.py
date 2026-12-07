@@ -38,12 +38,12 @@ from .contract import (
 from .documents import (
     _tree_entries,
     architecture_blueprint_paths,
-    boundary_document_paths,
     contract_document_paths,
     existing_document_paths,
     normalize_task_blueprint_anchors,
     read_document,
     resolve_scope_modules,
+    scoped_boundary_document_paths,
 )
 
 RECEIPT_SCHEMA = "the-guard-receipt/v1"
@@ -464,9 +464,10 @@ def scoped_contract_document_paths(
     declared_modules = {m["path"]: m for m in config.topology.get("modules", ())}
     paths: set[str] = {config.manifest_file}
     for module in touched:
-        paths.update(
-            boundary_document_paths(declared_modules.get(module, {"path": module}))
+        inline_docs, _ = scoped_boundary_document_paths(
+            declared_modules.get(module, {"path": module}), scope.changed_files
         )
+        paths.update(inline_docs)
     changed = set(scope.changed_files)
     blueprint_paths = architecture_blueprint_paths(config)
     eff_rev = revision or scope.head_sha

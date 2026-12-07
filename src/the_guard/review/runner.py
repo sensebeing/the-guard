@@ -590,7 +590,10 @@ def _build_provider_cmd(
         isolated_args = ["--ignore-rules"]
         for feature in CODEX_DISABLED_FEATURES:
             isolated_args.extend(["--disable", feature])
-        isolated_args.extend(["-c", "check_for_update_on_startup=false"])
+        isolated_args.extend([
+            "-c", "check_for_update_on_startup=false",
+            "-c", 'approval_policy="never"',
+        ])
         if disabled_mcp_servers:
             servers = ",".join(
                 f"{_format_toml_key(name)}={{enabled=false}}" for name in disabled_mcp_servers

@@ -33,6 +33,7 @@ from .provider import (
 )
 from .repository import (
     _collect_branch_delta,
+    _find_matching_prior_session,
     _is_boundary_refresh_round,
     _is_unchanged_rebuttal_round,
     collect_incremental_scope,
@@ -42,6 +43,7 @@ from .repository import (
     compute_review_contract_digest,
     git_common_dir,
     load_review_session,
+    load_valid_receipt,
     previous_review_scope,
     resolve_or_carry_forward_receipt,
     review_anchor_session,
@@ -281,21 +283,23 @@ def run_architecture_review(
         policy, contract_config, repo_root=repo_root, revision=scope.head_sha, scope=scope
     )
     branch = current_branch_name(repo_root)
-    stored_session = load_review_session(repo_root, branch)
+    stored_session = (
+        None if branch == "HEAD" else load_review_session(repo_root, branch)
+    ) or _find_matching_prior_session(repo_root, scope, branch)
     prior_session = stored_session
     receipt_contract_changed = prior_session is not None and (
         not prior_session.contract_digest or prior_session.contract_digest != current_contract_digest
     )
-    if force or not receipt_contract_changed:
+    if not force:
         existing = resolve_or_carry_forward_receipt(
             repo_root,
             scope,
             config=contract_config,
             policy=policy,
             contract_digest=current_contract_digest,
-            persist=not force,
+            persist=True,
         )
-        if existing is not None and not force:
+        if existing is not None:
             return ReviewResult(
                 verdict="GO",
                 summary=str(
@@ -346,7 +350,14 @@ def run_architecture_review(
         )
     )
     if force:
-        if existing is not None or (can_incremental and prior_session.session_id):
+        direct_receipt = load_valid_receipt(repo_root, scope.patch_digest)
+        has_direct_receipt = (
+            direct_receipt is not None
+            and direct_receipt.get("head_sha") == scope.head_sha
+            and direct_receipt.get("merge_base") == scope.merge_base
+            and direct_receipt.get("contract_digest") == current_contract_digest
+        )
+        if has_direct_receipt or (can_incremental and prior_session and prior_session.session_id):
             print("[arch-review] --force bypasses reusable review evidence; starting a full review.", file=sys.stderr)
         prior_session = None
         inc_scope = None

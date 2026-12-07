@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from ..config import GuardConfig, repository_path
 from ..git_helpers import (
@@ -41,6 +42,9 @@ def architecture_blueprint_paths(config: GuardConfig) -> set[str]:
     return architecture_document_paths(config) - {config.manifest_file}
 
 
+_SUBPACKAGE_DOC_NAMES = frozenset({"AGENTS.md", "CLAUDE.md", "README.md"})
+
+
 def boundary_document_paths(module: dict) -> set[str]:
     if module.get("retired", False):
         return set()
@@ -52,6 +56,47 @@ def boundary_document_paths(module: dict) -> set[str]:
             if PurePosixPath(module["path"]).suffix.lower() not in CODE_EXTENSIONS
         ),
     }
+
+
+def scoped_boundary_document_paths(
+    module: Mapping[str, Any],
+    changed_files: Collection[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Partition module boundary docs into inline docs and untouched nested sub-package pointers."""
+    all_docs = boundary_document_paths(dict(module))
+    if changed_files is None or not changed_files:
+        return all_docs, set()
+
+    raw_module_path = str(module.get("path") or "").strip("/")
+    if not raw_module_path:
+        return all_docs, set()
+
+    module_path = PurePosixPath(raw_module_path)
+    changed_set = set(changed_files)
+    inline_docs: set[str] = set()
+    pointer_docs: set[str] = set()
+
+    for doc_path in all_docs:
+        doc = PurePosixPath(doc_path)
+        is_nested_subpkg = (
+            doc.is_relative_to(module_path)
+            and doc.parent != module_path
+            and doc.name in _SUBPACKAGE_DOC_NAMES
+            and all(part.lower() != "docs" for part in doc.relative_to(module_path).parts[:-1])
+        )
+        if not is_nested_subpkg:
+            inline_docs.add(doc_path)
+            continue
+        subpkg_dir = doc.parent.as_posix()
+        subpkg_prefix = subpkg_dir + "/"
+        if doc_path in changed_set or any(
+            cf == subpkg_dir or cf.startswith(subpkg_prefix) for cf in changed_set
+        ):
+            inline_docs.add(doc_path)
+        else:
+            pointer_docs.add(doc_path)
+
+    return inline_docs, pointer_docs
 
 
 def contract_document_paths(config: GuardConfig) -> set[str]:

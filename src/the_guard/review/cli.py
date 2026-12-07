@@ -23,6 +23,7 @@ from .provider import probe_environment, resolve_provider_order
 from .repository import (
     collect_review_scope,
     diagnose_missing_receipt,
+    local_branch_behind_origin,
     resolve_or_carry_forward_receipt,
 )
 
@@ -47,6 +48,18 @@ def should_update_after_review(command: str, exit_code: int | None) -> bool:
         exit_code in {0, 2}
         and (not command or command.startswith("-") or command in {"run", "check-push"})
     )
+
+
+def _warn_if_explicit_base_behind_origin(root: Path, explicit_base: str | None) -> None:
+    if not explicit_base:
+        return
+    stale_branch = local_branch_behind_origin(root, explicit_base)
+    if stale_branch is not None:
+        print(
+            f"[arch-review] warning: local branch '{stale_branch}' is behind 'origin/{stale_branch}'; "
+            f"use '--base origin/{stale_branch}' or omit '--base'.",
+            file=sys.stderr,
+        )
 
 
 def _emit_check_push_json(
@@ -135,6 +148,7 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
             elif args.input_json is not None:
                 data = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
             else:
+                _warn_if_explicit_base_behind_origin(root, args.main_branch)
                 scope = collect_review_scope(root, main_branch=main_branch)
                 receipt = resolve_or_carry_forward_receipt(root, scope)
                 if receipt is None:
@@ -196,6 +210,7 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
                     detail="Skipped while THE_GUARD_REVIEW_ACTIVE=1.",
                 )
             return 0
+        _warn_if_explicit_base_behind_origin(root, args.main_branch)
         scope = collect_review_scope(root, main_branch=main_branch, head_ref=head_ref)
         snapshot_config = load_config(root, revision=scope.head_sha)
         snapshot_policy = load_policy(

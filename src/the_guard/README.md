@@ -59,7 +59,10 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
 - Review Contract `v3` retains the first reviewed head and binding task blueprint revisions.
   Receipt reuse and carry-forward require the scoped `contract_digest`, which covers
   `REVIEW_CONTRACT_VERSION`, repository configuration, applicable policy rules, root instructions,
-  touched-module boundary documents, global architecture blueprints only when modified in
+  touched-module scoped boundary documents (`scoped_boundary_document_paths` keeps module-root,
+  external, non-`AGENTS`/`CLAUDE`/`README`, and `docs/`-subfolder docs always inlined while
+  scoping nested sub-package `AGENTS.md`/`CLAUDE.md`/`README.md` docs to touched sub-packages in
+  both prompt loading and receipt hashing), global architecture blueprints only when modified in
   `scope.changed_files` (shared via `scoped_contract_document_paths` between receipt hashing and
   `contract_change_causes`), touched module declarations (including `role` and `boundary_docs`),
   one-hop neighbour structural projections (`path`, `layer`, `dependencies`, `retired`, omitting
@@ -101,8 +104,10 @@ pause, a stale global installation can trigger an immediate background repair. A
 venv can delegate while the current global installation follows the six-hour update interval.
 
 Provider processes receive an environment cleared of inherited Git repository selectors.
-Codex isolation homes trust the worktree and common repository root, and provider stream decoding
-combines stderr with structured stdout errors so quota or auth failures trigger provider cooldowns.
+Codex isolation homes trust the worktree and common repository root, pin
+`approval_policy = "never"` in isolated `config.toml` and `-c approval_policy="never"` on both
+`codex exec` and `codex exec resume`, and provider stream decoding combines stderr with structured
+stdout errors so quota or auth failures trigger provider cooldowns.
 
 For both `codex exec` and `codex exec resume`, static reviews disable each `[mcp_servers]`
 entry discovered in `.codex/config.toml` layers up to the active worktree's Git root. A single
@@ -140,12 +145,14 @@ Discovery reports observed structure; it never grants ownership or changes decla
 Review reads committed snapshots. Only the local workflow writes receipts, logs and configuration.
 
 Full prompts read the committed root manifest prose, architecture blueprints and touched
-module boundaries. When `.guard/config.json` is not modified by the branch, `## Declared topology`
-projects module entries by scope and renders compact JSON: touched modules retain full declarations
-(including `role` and `boundary_docs`), one-hop upstream/downstream neighbours retain `path`,
-`layer`, `dependencies`, `retired`, and `role`, and unrelated modules keep structural fields
-(`path`, `layer`, `dependencies`, `retired`) with a note pointing to `.guard/config.json` and
-`ARCHITECTURE.md`; editing `.guard/config.json` retains the full configuration. Root instructions, root `ARCHITECTURE.md` and touched module
+module scoped boundary documents (emitting a compact single-line pointer for untouched nested
+sub-package boundary docs). `## Declared topology` always projects module entries by scope and
+renders compact JSON (including when `.guard/config.json` is modified by the branch, with a note
+to inspect `.guard/config.json` via its batch diff instead of dumping the full file): touched
+modules retain full declarations (including `role` and `boundary_docs`), one-hop
+upstream/downstream neighbours retain `path`, `layer`, `dependencies`, `retired`, and `role`, and
+unrelated modules keep structural fields (`path`, `layer`, `dependencies`, `retired`) while
+directing reviewers not to dump full `.guard/config.json` or `ARCHITECTURE.md`. Root instructions, root `ARCHITECTURE.md` and touched module
 `AGENTS.md` / `CLAUDE.md` have priority with a 60,000 UTF-8 byte per-file limit. Other reference
 documents have a 24,000 UTF-8 byte limit. The document section has a 180,000 UTF-8 byte budget.
 Oversized documents use a heading index with line numbers and a snapshot read command.
@@ -228,7 +235,13 @@ within a retired path.
 
 Review CLI, `guard check --github-pr`, check-push and protected-push checks read the exact target Git snapshot directly,
 without creating temporary worktrees. Review CLI subcommands (`run`, `check-push`, `probe`, `publish-github`)
-accept `--base` as an alias for `--main-branch`. `guard review check-push --head <rev>` verifies a
+accept `--base` as an alias for `--main-branch`, and warn on stderr without overriding when an
+explicit `--base <ref>` names a local branch strictly behind `origin/<ref>`. When exact
+`(worktree, branch)` session lookup misses, `engine` falls back via `_find_matching_prior_session`
+(exact `patch_digest` across branch rename/detached `HEAD`, or same-worktree detached-`HEAD`
+overlapping paths) without bypassing contract or delta checks, and receipt resolution runs
+whenever `not force` even if an old branch session has a stale contract digest. Bounded diff
+previews exclude already-inlined files from `Session Batch Read Plan` commands. `guard review check-push --head <rev>` verifies a
 specific commit or ref and defaults to `HEAD` when omitted, and `--json` emits structured status output
 (`status`, `provider`, `digest`, `head_sha`, `merge_base`, `detail`, plus `findings` on static failure). Exact snapshot reads use committed
 submodule metadata, reject unavailable blobs and disable working-tree rename inference for both

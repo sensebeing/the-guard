@@ -3489,3 +3489,112 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     self.assertIn("-header v1\n+header upstream change", r2_prompt)
                     self.assertIn("-footer v1\n+footer branch edit", r2_prompt)
                     self.assertNotIn("Changed architecture blueprint `ARCHITECTURE.md`. See the verified incremental scope.", r2_prompt)
+
+    def test_symlinked_boundary_changed_docs_emits_single_diff_in_incremental_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            (repo / "services/a/AGENTS.md").symlink_to("CLAUDE.md")
+            _git(repo, "add", "services/a/AGENTS.md")
+            _git(repo, "commit", "-m", "symlink AGENTS.md to CLAUDE.md in services/a")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            first = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual(first.verdict, "GO")
+
+            # Upstream edits CLAUDE.md (which both services/a/AGENTS.md and services/a/CLAUDE.md resolve to).
+            _git(repo, "switch", "main")
+            (repo / "services/a/CLAUDE.md").write_text("a updated via symlink target\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "upstream edit to services/a/CLAUDE.md")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            second = run_architecture_review(repo, env=env)
+            self.assertEqual((second.verdict, second.mode, second.session_id), ("GO", "incremental", first.session_id))
+            prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text(encoding="utf-8")
+            self.assertEqual(prompt.count("Boundary diff outside the verified branch delta:"), 1)
+            self.assertEqual(prompt.count("+a updated via symlink target"), 1)
+
+    def test_session_lookup_and_receipt_reuse_across_detached_head_rename_and_stale_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            fake_bin = Path(env["HOME"]) / ".local/bin"
+            _write_exec(
+                fake_bin / "claude",
+                "#!/usr/bin/env python3\n"
+                "import json, os, subprocess, sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print('2.0.0')\n"
+                "    raise SystemExit(0)\n"
+                "if os.environ.get('FAIL_IF_INVOKED') == '1':\n"
+                "    raise SystemExit('provider must not be invoked')\n"
+                "sys.stdin.read()\n"
+                "if '--resume' in sys.argv:\n"
+                "    sid = sys.argv[sys.argv.index('--resume') + 1]\n"
+                "elif '--session-id' in sys.argv:\n"
+                "    sid = sys.argv[sys.argv.index('--session-id') + 1]\n"
+                "else:\n"
+                "    sid = 'fresh-session'\n"
+                "verdict = os.environ.get('FAKE_VERDICT', 'GO')\n"
+                "findings = [] if verdict == 'GO' else [{\n"
+                "    'rule_id': 'guard.single-source-of-truth', 'file': 'services/a/main.py', 'line': 1,\n"
+                "    'issue': 'needs justification', 'required_fix': 'justify or simplify',\n"
+                "    'finding_origin': 'initial_full_scope',\n"
+                "}]\n"
+                "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}))\n"
+                "print(json.dumps({'type': 'result', 'result': {'structured_output': {\n"
+                "    'reviewed_head_sha': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),\n"
+                "    'verdict': verdict, 'summary': f'review {verdict}', 'blocking_findings': findings,\n"
+                "}}}))\n",
+            )
+            # Round 1: NO-GO on topic branch modifying services/a/main.py (new commit so no prior GO receipt).
+            (repo / "services/a/main.py").write_text("value = 3\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "round 1 nogo change")
+            r1 = run_architecture_review(repo, env={**env, "FAKE_VERDICT": "NO-GO"}, force=True)
+            self.assertEqual((r1.verdict, r1.mode), ("NO-GO", "full"))
+            self.assertTrue(r1.session_id)
+
+            # 1) Renamed branch with identical patch_digest matches prior session for rebuttal.
+            _git(repo, "branch", "-m", "topic", "topic-renamed")
+            rebuttal = run_architecture_review(
+                repo, env=env, reviewer_note="services/a/main.py:1 satisfies contract"
+            )
+            self.assertEqual((rebuttal.verdict, rebuttal.mode, rebuttal.session_id), ("GO", "incremental", r1.session_id))
+
+            # 2) Detached HEAD on same patch_digest reuses GO receipt without invoking provider.
+            _git(repo, "checkout", "--detach", "HEAD")
+            reused = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual(reused.verdict, "GO")
+            self.assertTrue(reused.provider.startswith("reused:"))
+
+            # 3) Detached HEAD in same worktree with overlapping edit resumes incrementally.
+            (repo / "services/a/main.py").write_text("value = 99\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "detached head follow-up edit")
+            detached_inc = run_architecture_review(repo, env=env)
+            self.assertEqual(
+                (detached_inc.verdict, detached_inc.mode, detached_inc.session_id),
+                ("GO", "incremental", r1.session_id),
+            )
+
+            # 4) Detached HEAD on an UNRELATED branch in the same worktree is NOT mis-matched.
+            _git(repo, "checkout", "--detach", "main")
+            (repo / "services/c/main.py").write_text("value = 42\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "unrelated branch edit on detached head")
+            unrelated = run_architecture_review(repo, env=env)
+            self.assertEqual(unrelated.mode, "full")
+            self.assertNotEqual(unrelated.session_id, r1.session_id)
+
+            # 5) Stale old branch session contract_digest does NOT block valid GO receipt reuse.
+            _git(repo, "switch", "topic-renamed")
+            stored = load_review_session(repo, "topic-renamed")
+            assert stored is not None
+            save_review_session(
+                repo,
+                replace(stored, contract_digest="stale-old-contract-digest"),
+            )
+            reused_despite_stale = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual(reused_despite_stale.verdict, "GO")
+            self.assertTrue(reused_despite_stale.provider.startswith("reused:"))
