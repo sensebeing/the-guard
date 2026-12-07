@@ -914,7 +914,12 @@ def _snapshot_context(
     for module in sorted(touched):
         declaration = declared_modules.get(module, {"path": module})
         inline_docs, pointer_docs = scoped_boundary_document_paths(
-            declaration, scope.changed_files
+            declaration,
+            scope.changed_files,
+            repo_root=repo_root,
+            revision=scope.head_sha,
+            snapshot_modes=modes,
+            tree_entries=entries,
         )
         for path in inline_docs:
             boundary_owners.setdefault(path, set()).add(module)
@@ -1280,8 +1285,15 @@ def _render_module_context_delta(
     try:
         previous_scope, prior_config = previous_review_scope(repo_root, session)
         prior_policy = load_policy(repo_root, revision=prior_head, config=prior_config)
+        prior_modes: dict[str, str] = {}
+        prior_entries: dict[str, tuple[str, str]] = {}
         prior_touched, _, _ = resolve_scope_modules(
-            repo_root, previous_scope, prior_config, revision=prior_head
+            repo_root,
+            previous_scope,
+            prior_config,
+            revision=prior_head,
+            snapshot_modes=prior_modes,
+            tree_entries=prior_entries,
         )
         prior_modules = {module["path"]: module for module in prior_config.topology.get("modules", ())}
         common_modules = prior_touched & context.touched
@@ -1290,6 +1302,10 @@ def _render_module_context_delta(
             for path in scoped_boundary_document_paths(
                 prior_modules.get(module, {"path": module}),
                 previous_scope.changed_files,
+                repo_root=repo_root,
+                revision=prior_head,
+                snapshot_modes=prior_modes,
+                tree_entries=prior_entries,
             )[0]
         }
         current_blueprints = architecture_blueprint_paths(current_config)

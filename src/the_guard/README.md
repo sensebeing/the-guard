@@ -61,8 +61,8 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   `REVIEW_CONTRACT_VERSION`, repository configuration, applicable policy rules, root instructions,
   touched-module scoped boundary documents (`scoped_boundary_document_paths` keeps module-root,
   external, non-`AGENTS`/`CLAUDE`/`README`, and `docs/`-subfolder docs always inlined while
-  scoping nested sub-package `AGENTS.md`/`CLAUDE.md`/`README.md` docs to touched sub-packages in
-  both prompt loading and receipt hashing), global architecture blueprints only when modified in
+  scoping nested sub-package `AGENTS.md`/`CLAUDE.md`/`README.md` docs to touched sub-packages or
+  changed symlink targets/aliases in both prompt loading and receipt hashing), global architecture blueprints only when modified in
   `scope.changed_files` (shared via `scoped_contract_document_paths` between receipt hashing and
   `contract_change_causes`), touched module declarations (including `role` and `boundary_docs`),
   one-hop neighbour structural projections (`path`, `layer`, `dependencies`, `retired`, omitting

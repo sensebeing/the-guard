@@ -36,11 +36,13 @@ from the_guard.review.repository import (
     collect_incremental_scope,
     load_review_session,
     load_valid_receipt,
+    resolve_or_carry_forward_receipt,
 )
 from the_guard.review.session import (
     ReviewSessionState,
     _snapshot_document_bodies,
     compute_review_contract_digest,
+    scoped_contract_document_paths,
 )
 from the_guard.topology import check_contract_drift, run_topology_guard
 from the_guard.topology.imports import extract_imports
@@ -1091,3 +1093,88 @@ class LargeDiffTests(ArchitectureReviewTestCase):
             synthetic_entries, command_prefix="git -C /repo diff a..b --"
         )
         self.assertLessEqual(len(batches), 2)
+
+    def test_scoped_boundary_external_symlink_target_edit_invalidates_rebased_carry_forward(self):
+        module_decl = {
+            "path": "services/_shared",
+            "layer": "foundation",
+            "role": "Shared helpers",
+            "boundary_docs": [
+                "services/_shared/auth/README.md",
+                "services/_shared/billing/README.md",
+            ],
+        }
+        filler = "\n".join(f"rule line {i}" for i in range(25))
+        initial_auth = f"auth header v1\n{filler}\nauth footer v1\n"
+        self.write(".guard/config.json", json.dumps({"topology": {"modules": [module_decl]}}).encode())
+        self.write("docs/auth-owner.md", initial_auth.encode())
+        self.write("docs/billing-owner.md", b"# Billing Owner\nUNTOUCHED_BILLING_SYMLINK_BODY\n")
+        (self.repo / "services/_shared/auth").mkdir(parents=True, exist_ok=True)
+        (self.repo / "services/_shared/billing").mkdir(parents=True, exist_ok=True)
+        (self.repo / "services/_shared/auth/README.md").symlink_to("../../../docs/auth-owner.md")
+        (self.repo / "services/_shared/billing/README.md").symlink_to("../../../docs/billing-owner.md")
+        base = self.commit("seed external symlink subpackage boundaries")
+        _git(self.repo, "branch", "-f", "main", base)
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+        _git(self.repo, "switch", "-C", "topic")
+
+        # Branch edits ONLY the external symlink target docs/auth-owner.md (footer).
+        branch_auth = f"auth header v1\n{filler}\nauth footer branch edit\n"
+        self.write("docs/auth-owner.md", branch_auth.encode())
+        head1 = self.commit("edit external symlink target footer")
+        scope1 = collect_review_scope(self.repo)
+        cfg1 = load_config(self.repo, revision=head1)
+        pol1 = load_policy(self.repo, revision=head1, config=cfg1)
+
+        scoped_docs = scoped_contract_document_paths(
+            cfg1, scope1, {"services/_shared"}, repo_root=self.repo, revision=head1
+        )
+        self.assertIn("services/_shared/auth/README.md", scoped_docs)
+        self.assertNotIn("services/_shared/billing/README.md", scoped_docs)
+
+        prompt1 = build_review_prompt(self.repo, scope1)
+        self.assertIn("auth footer branch edit", prompt1)
+        self.assertNotIn("UNTOUCHED_BILLING_SYMLINK_BODY", prompt1)
+        self.assertIn("`services/_shared/billing/README.md`", prompt1)
+
+        digest1 = compute_review_contract_digest(pol1, cfg1, repo_root=self.repo, revision=head1, scope=scope1)
+        first = run_architecture_review(self.repo, reviewer_fn=lambda _: {
+            "verdict": "GO", "summary": "reviewed external symlink boundary", "blocking_findings": [],
+        })
+        self.assertEqual(first.verdict, "GO")
+        session = load_review_session(self.repo)
+        assert session is not None
+
+        # Upstream main edits the remaining contract text (header) of docs/auth-owner.md,
+        # and topic rebases cleanly keeping the exact same branch patch_digest.
+        _git(self.repo, "switch", "main")
+        upstream_auth = f"auth header UPSTREAM CONTRACT CHANGE\n{filler}\nauth footer v1\n"
+        self.write("docs/auth-owner.md", upstream_auth.encode())
+        main2 = self.commit("upstream edits external symlink target header")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", main2)
+        _git(self.repo, "switch", "topic")
+        _git(self.repo, "rebase", "main")
+
+        scope2 = collect_review_scope(self.repo)
+        self.assertEqual(scope2.patch_digest, scope1.patch_digest)
+        cfg2 = load_config(self.repo, revision=scope2.head_sha)
+        pol2 = load_policy(self.repo, revision=scope2.head_sha, config=cfg2)
+        digest2 = compute_review_contract_digest(pol2, cfg2, repo_root=self.repo, revision=scope2.head_sha, scope=scope2)
+        self.assertNotEqual(digest2, digest1)
+        self.assertIsNone(
+            resolve_or_carry_forward_receipt(self.repo, scope2, persist=False, config=cfg2, policy=pol2)
+        )
+
+        # Incremental boundary refresh delivers the upstream contract change diff for the symlinked doc.
+        inc_prompt = build_incremental_review_prompt(
+            self.repo,
+            scope2,
+            session,
+            None,
+            receipt_contract_changed=True,
+            same_branch_patch=True,
+            policy=pol2,
+            config=cfg2,
+        )
+        self.assertIn("auth header UPSTREAM CONTRACT CHANGE", inc_prompt)
+        self.assertNotIn("UNTOUCHED_BILLING_SYMLINK_BODY", inc_prompt)

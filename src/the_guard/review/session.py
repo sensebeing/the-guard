@@ -462,15 +462,20 @@ def scoped_contract_document_paths(
     index docs do not invalidate receipts for unrelated branches.
     """
     declared_modules = {m["path"]: m for m in config.topology.get("modules", ())}
+    eff_rev = revision or scope.head_sha
     paths: set[str] = {config.manifest_file}
     for module in touched:
         inline_docs, _ = scoped_boundary_document_paths(
-            declared_modules.get(module, {"path": module}), scope.changed_files
+            declared_modules.get(module, {"path": module}),
+            scope.changed_files,
+            repo_root=repo_root,
+            revision=eff_rev,
+            snapshot_modes=snapshot_modes,
+            tree_entries=tree_entries,
         )
         paths.update(inline_docs)
     changed = set(scope.changed_files)
     blueprint_paths = architecture_blueprint_paths(config)
-    eff_rev = revision or scope.head_sha
     modes = snapshot_modes
     entries = tree_entries
     if repo_root is not None and modes is None:

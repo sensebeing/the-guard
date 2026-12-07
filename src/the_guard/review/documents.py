@@ -61,8 +61,18 @@ def boundary_document_paths(module: dict) -> set[str]:
 def scoped_boundary_document_paths(
     module: Mapping[str, Any],
     changed_files: Collection[str] | None = None,
+    *,
+    repo_root: Path | None = None,
+    revision: str | None = None,
+    snapshot_modes: dict[str, str] | None = None,
+    tree_entries: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[set[str], set[str]]:
-    """Partition module boundary docs into inline docs and untouched nested sub-package pointers."""
+    """Partition module boundary docs into inline docs and untouched nested sub-package pointers.
+
+    When snapshot context (`repo_root` and `revision`) is provided, symlink-backed nested
+    sub-package boundary docs whose resolved targets or aliases appear in `changed_files`
+    are treated as touched and placed in `inline_docs` (consistent with `_boundary_alias_owners`).
+    """
     all_docs = boundary_document_paths(dict(module))
     if changed_files is None or not changed_files:
         return all_docs, set()
@@ -74,7 +84,7 @@ def scoped_boundary_document_paths(
     module_path = PurePosixPath(raw_module_path)
     changed_set = set(changed_files)
     inline_docs: set[str] = set()
-    pointer_docs: set[str] = set()
+    unmatched_nested: list[str] = []
 
     for doc_path in all_docs:
         doc = PurePosixPath(doc_path)
@@ -92,6 +102,37 @@ def scoped_boundary_document_paths(
         if doc_path in changed_set or any(
             cf == subpkg_dir or cf.startswith(subpkg_prefix) for cf in changed_set
         ):
+            inline_docs.add(doc_path)
+        else:
+            unmatched_nested.append(doc_path)
+
+    if not unmatched_nested:
+        return inline_docs, set()
+
+    chains: dict[str, tuple[str, ...]] = {}
+    if repo_root is not None and revision:
+        modes = snapshot_modes
+        entries = tree_entries
+        if modes is None:
+            fetched = _tree_entries(repo_root, unmatched_nested, revision)
+            if entries is not None:
+                entries.update(fetched)
+            else:
+                entries = fetched
+            modes = {path: mode for path, (mode, _) in fetched.items()}
+        symlink_paths = [path for path in unmatched_nested if modes.get(path) == "120000"]
+        if symlink_paths:
+            chains = resolve_revision_symlinks(
+                repo_root,
+                symlink_paths,
+                revision=revision,
+                tree_entries=entries,
+                snapshot_modes=modes,
+            )
+
+    pointer_docs: set[str] = set()
+    for doc_path in unmatched_nested:
+        if doc_path in chains and (set(chains[doc_path]) & changed_set):
             inline_docs.add(doc_path)
         else:
             pointer_docs.add(doc_path)
