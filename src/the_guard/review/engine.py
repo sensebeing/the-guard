@@ -26,6 +26,7 @@ from .prompt import (
     build_review_prompt,
 )
 from .provider import (
+    codex_isolation_scope_key,
     record_provider_cooldown,
     record_working_provider,
     resolve_provider_model_config,
@@ -62,6 +63,7 @@ from .session import (
     ReviewSessionState,
     applicable_policy_rules,
     compute_session_contract_digest,
+    is_valid_codex_home_key,
     session_config_invalidated,
 )
 
@@ -422,6 +424,7 @@ def run_architecture_review(
     resolved_session_id = ""
     log_path = ""
     effective_mode = "full"
+    effective_codex_home_key = ""
 
     if reviewer_fn is not None:
         full_prompt = _get_full_prompt()
@@ -486,6 +489,20 @@ def run_architecture_review(
             for resume_failed in (False, True):
                 plan = _provider_review_plan(**plan_inputs, resume_failed=resume_failed)
                 prompt = plan.incremental_prompt if plan.mode == "incremental" else _get_full_prompt()
+                attempt_codex_home_key = ""
+                if provider == "codex":
+                    if plan.mode == "incremental" and prior_session is not None:
+                        attempt_codex_home_key = (
+                            prior_session.codex_home_key
+                            if is_valid_codex_home_key(prior_session.codex_home_key)
+                            else codex_isolation_scope_key(
+                                Path(prior_session.worktree_path), prior_session.branch, eff_env
+                            )
+                        )
+                    else:
+                        attempt_codex_home_key = codex_isolation_scope_key(
+                            repo_root, branch, eff_env
+                        )
                 try:
                     payload, resolved_session_id, log_path = _run_with_transient_retries(
                         lambda: _invoke_provider(
@@ -498,6 +515,7 @@ def run_architecture_review(
                             mode=plan.mode,
                             full_review_reason=plan.full_review_reason,
                             resume_session_id=plan.resume_session_id or None,
+                            codex_home_key=attempt_codex_home_key or None,
                             prev_head_sha=prev_head_sha,
                             reviewer_note=eff_note,
                             model=model,
@@ -524,6 +542,7 @@ def run_architecture_review(
 
                 chosen_provider = provider
                 effective_mode = plan.mode
+                effective_codex_home_key = attempt_codex_home_key if provider == "codex" else ""
                 if not forced_provider:
                     record_working_provider(repo_root, provider, binary_path, eff_env)
                 break
@@ -570,6 +589,7 @@ def run_architecture_review(
             session_contract_digest=current_session_contract_digest,
             last_context_head_sha=scope.head_sha,
             last_context_merge_base=scope.merge_base,
+            codex_home_key=effective_codex_home_key if chosen_provider == "codex" else "",
         ),
     )
     if result.verdict == "GO":

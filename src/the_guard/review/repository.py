@@ -12,7 +12,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..config import GuardConfig, load_config
-from ..git_helpers import clean_git_env, diff_has_content, git_ok, stream_patch_id, tree_entries_map
+from ..git_helpers import (
+    clean_git_env,
+    diff_has_content,
+    git_ok,
+    local_branch_behind_origin,
+    stream_patch_id,
+    tree_entries_map,
+)
 from ..policy import Policy, load_policy
 from .contract import (
     CODE_EXTENSIONS,
@@ -181,24 +188,6 @@ def _find_matching_prior_session(
             ):
                 return session
     return None
-
-
-def local_branch_behind_origin(repo_root: Path, ref: str) -> str | None:
-    """Return local branch name if `refs/heads/<name>` is strictly behind `refs/remotes/origin/<name>`."""
-    branch_name = ref.removeprefix("refs/heads/")
-    if not branch_name:
-        return None
-    local_sha = _git_text(
-        repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}^{{commit}}", check=False
-    )
-    if not local_sha:
-        return None
-    remote_sha = _git_text(
-        repo_root, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch_name}^{{commit}}", check=False
-    )
-    if not remote_sha or local_sha == remote_sha:
-        return None
-    return branch_name if _is_ancestor(repo_root, local_sha, remote_sha) else None
 
 
 def review_logs_dir(repo_root: Path, env: dict[str, str] | None = None) -> Path:

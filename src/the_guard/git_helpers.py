@@ -594,6 +594,39 @@ class BaseFileReader:
         return renames
 
 
+def local_branch_behind_origin(repo_root: Path, ref: str) -> str | None:
+    """Return local branch name if `refs/heads/<name>` is strictly behind `refs/remotes/origin/<name>`."""
+    branch_name = ref.removeprefix("refs/heads/")
+    if not branch_name:
+        return None
+    local_sha = (
+        git_stdout(
+            repo_root,
+            [*_SNAPSHOT_GIT, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}^{{commit}}"],
+        )
+        or ""
+    ).strip()
+    if not local_sha:
+        return None
+    remote_sha = (
+        git_stdout(
+            repo_root,
+            [*_SNAPSHOT_GIT, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch_name}^{{commit}}"],
+        )
+        or ""
+    ).strip()
+    if not remote_sha or local_sha == remote_sha:
+        return None
+    return (
+        branch_name
+        if git_ok(
+            repo_root,
+            [*_SNAPSHOT_GIT, "merge-base", "--is-ancestor", local_sha, remote_sha],
+        )
+        else None
+    )
+
+
 def resolve_changed_base(
     root: Path, base: str | None = None, *, main_branch: str = "main"
 ) -> str:

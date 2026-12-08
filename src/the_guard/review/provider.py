@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,12 @@ from .contract import (
     PROVIDERS,
 )
 from .repository import git_common_dir
-from .session import MAX_RETAINED_SESSIONS, worktree_session_key
+from .session import (
+    MAX_RETAINED_SESSIONS,
+    is_valid_codex_home_key,
+    list_review_sessions,
+    worktree_session_key,
+)
 
 ISOLATED_CODEX_HOME_MAX_AGE_SECONDS = 24 * 3600
 
@@ -159,12 +165,34 @@ def codex_isolation_scope_key(
     return hashlib.sha256(f"{session_key}:{source_key}".encode("utf-8")).hexdigest()[:16]
 
 
+def _protected_codex_home_names(
+    common_dir: Path, env: dict[str, str] | None = None
+) -> set[str]:
+    protected: set[str] = set()
+    for session in list_review_sessions(common_dir):
+        worktree = Path(session.worktree_path)
+        try:
+            if not worktree.exists():
+                continue
+        except OSError:
+            continue
+        if is_valid_codex_home_key(session.codex_home_key):
+            protected.add(session.codex_home_key)
+        else:
+            try:
+                protected.add(codex_isolation_scope_key(worktree, session.branch, env))
+            except OSError:
+                continue
+    return protected
+
+
 def _prune_isolated_codex_homes(
     homes_root: Path,
     keep_name: str,
     gc_fd: int | None = None,
     *,
     now: float | None = None,
+    protected_names: Collection[str] = (),
 ) -> None:
     owns_gc_fd = gc_fd is None
     if owns_gc_fd:
@@ -184,11 +212,19 @@ def _prune_isolated_codex_homes(
             key=lambda entry: entry[0],
             reverse=True,
         )
-        for index, (mtime, item) in enumerate(dirs):
-            expired = (
-                index >= MAX_RETAINED_SESSIONS - 1
-                or current_time - mtime > ISOLATED_CODEX_HOME_MAX_AGE_SECONDS
-            )
+        protected = set(protected_names)
+        protected_count = sum(1 for _, item in dirs if item.name in protected)
+        spare_unprotected = max(0, MAX_RETAINED_SESSIONS - 1 - protected_count)
+        unprotected_index = 0
+        for mtime, item in dirs:
+            if item.name in protected:
+                expired = False
+            else:
+                expired = (
+                    unprotected_index >= spare_unprotected
+                    or current_time - mtime > ISOLATED_CODEX_HOME_MAX_AGE_SECONDS
+                )
+                unprotected_index += 1
             lock_path = item / ".review.lock"
             try:
                 lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o600)
@@ -241,6 +277,7 @@ def isolated_codex_home(
     worktree_path: Path,
     branch: str = "",
     env: dict[str, str] | None = None,
+    scope_key: str | None = None,
 ):
     homes_root = common_dir / CODEX_ISOLATED_HOMES_DIRNAME
     homes_root.mkdir(parents=True, exist_ok=True)
@@ -251,7 +288,12 @@ def isolated_codex_home(
     review_locked = False
     try:
         fcntl.flock(gc_fd, fcntl.LOCK_EX)
-        target_home = homes_root / codex_isolation_scope_key(worktree_path, branch, env)
+        resolved_scope_key = (
+            scope_key
+            if is_valid_codex_home_key(scope_key)
+            else codex_isolation_scope_key(worktree_path, branch, env)
+        )
+        target_home = homes_root / resolved_scope_key
         target_home.mkdir(parents=True, exist_ok=True)
         target_home.chmod(0o700)
         os.utime(target_home, None)
@@ -260,7 +302,13 @@ def isolated_codex_home(
             os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0),
             0o600,
         )
-        _prune_isolated_codex_homes(homes_root, keep_name=target_home.name, gc_fd=gc_fd)
+        protected_names = _protected_codex_home_names(common_dir, env)
+        _prune_isolated_codex_homes(
+            homes_root,
+            keep_name=target_home.name,
+            gc_fd=gc_fd,
+            protected_names=protected_names,
+        )
         fcntl.flock(gc_fd, fcntl.LOCK_UN)
         fcntl.flock(review_fd, fcntl.LOCK_EX)
         review_locked = True

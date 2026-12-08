@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from collections import Counter
 from collections.abc import Collection, Mapping
@@ -56,8 +57,9 @@ MAX_RETAINED_LOGS_PER_WORKTREE = 4
 MIN_RETAINED_RECENT_RUNS = 10
 MAX_RETAINED_WORKTREE_LOG_AGE_SECONDS = 7 * 24 * 3600
 MAX_INDEX_LOG_BYTES = 2 * 1024 * 1024
-MAX_RETAINED_SESSIONS = 12
+MAX_RETAINED_SESSIONS = 32
 MAX_RETAINED_RECEIPTS = 200
+_CODEX_HOME_KEY_RE = re.compile(r"[0-9a-f]{16}")
 _LOGGER = logging.getLogger(__name__)
 _SCOPED_RULE_KEYS = ("retired_tables", "forbidden_patterns", "forbidden_imports")
 _FRONTEND_EXTENSIONS = frozenset({
@@ -74,6 +76,10 @@ _FRONTEND_LANGUAGES = frozenset({
     "swift", "typescript", "javascript", "kotlin", "dart", "objective-c", "html", "css",
 })
 _SKILL_PREFIXES = ("skills/", ".agents/", ".claude/", ".codex/")
+
+
+def is_valid_codex_home_key(value: Any) -> bool:
+    return isinstance(value, str) and bool(_CODEX_HOME_KEY_RE.fullmatch(value))
 
 
 def _snapshot_document_bodies(
@@ -800,6 +806,7 @@ class ReviewSessionState:
     session_contract_digest: str = ""
     last_context_head_sha: str = ""
     last_context_merge_base: str = ""
+    codex_home_key: str = ""
 
     @property
     def context_head_sha(self) -> str:
@@ -983,6 +990,11 @@ def _read_review_session(path: Path) -> ReviewSessionState | None:
             return {}
         return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str)}
 
+    raw_codex_home_key = raw.get("codex_home_key")
+    codex_home_key = (
+        raw_codex_home_key if is_valid_codex_home_key(raw_codex_home_key) else ""
+    )
+
     return ReviewSessionState(
         worktree_path=worktree_path,
         branch=branch,
@@ -1003,6 +1015,7 @@ def _read_review_session(path: Path) -> ReviewSessionState | None:
         session_contract_digest=str(raw.get("session_contract_digest") or ""),
         last_context_head_sha=str(raw.get("last_context_head_sha") or raw.get("last_head_sha") or ""),
         last_context_merge_base=str(raw.get("last_context_merge_base") or raw.get("merge_base") or ""),
+        codex_home_key=codex_home_key,
     )
 
 
@@ -1065,6 +1078,9 @@ def save_review_session(common_dir: Path, state: ReviewSessionState) -> Path:
         "last_submodule_shas": dict(state.last_submodule_shas),
         "contract_digest": state.contract_digest,
         "session_contract_digest": state.session_contract_digest,
+        "codex_home_key": (
+            state.codex_home_key if is_valid_codex_home_key(state.codex_home_key) else ""
+        ),
         "round_count": state.round_count,
         "updated_at": state.updated_at or datetime.now(UTC).isoformat(),
     }

@@ -1963,14 +1963,16 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             _prune_isolated_codex_homes(homes_root, keep.name, now=now)
             self.assertFalse(active.exists())
 
-    def test_prune_isolated_codex_homes_keeps_eleven_recent_homes_plus_current(self) -> None:
+    def test_prune_isolated_codex_homes_keeps_recent_homes_up_to_session_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             homes_root = Path(td)
             now = 1_700_000_000
+            cap = review_session.MAX_RETAINED_SESSIONS
+            self.assertEqual(cap, 32)
             keep = homes_root / "current"
             keep.mkdir()
-            os.utime(keep, (now - 20, now - 20))
-            for index in range(13):
+            os.utime(keep, (now - 100, now - 100))
+            for index in range(cap + 2):
                 home = homes_root / f"home-{index}"
                 home.mkdir()
                 os.utime(home, (now - index, now - index))
@@ -1980,8 +1982,262 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
 
             self.assertEqual(
                 {home.name for home in homes_root.iterdir() if home.is_dir()},
-                {"current", *(f"home-{index}" for index in range(11))},
+                {"current", *(f"home-{index}" for index in range(cap - 1))},
             )
+
+    def test_prune_isolated_codex_homes_protects_active_worktree_sessions_and_evicts_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            common_dir = tmp / "common"
+            common_dir.mkdir()
+            src_home = tmp / "source-codex"
+            src_home.mkdir()
+            (src_home / "auth.json").write_text("{}", encoding="utf-8")
+            env = {"CODEX_HOME": str(src_home)}
+
+            live_explicit_wt = tmp / "live-explicit"
+            live_legacy_wt = tmp / "live-legacy"
+            deleted_wt = tmp / "deleted-wt"
+            current_wt = tmp / "current-wt"
+            for wt in (live_explicit_wt, live_legacy_wt, current_wt):
+                wt.mkdir()
+
+            explicit_key = "0123456789abcdef"
+            legacy_key = codex_isolation_scope_key(live_legacy_wt, "legacy-branch", env)
+            deleted_key = "fedcba9876543210"
+            unreferenced_key = "aaaaaaaaaaaaaaaa"
+
+            def _save(wt: Path, branch: str, key: str) -> None:
+                review_session.save_review_session(
+                    common_dir,
+                    review_session.ReviewSessionState(
+                        worktree_path=str(wt),
+                        branch=branch,
+                        merge_base="1" * 40,
+                        provider="codex",
+                        session_id="sid-" + branch,
+                        last_head_sha="2" * 40,
+                        last_patch_digest="3" * 40,
+                        last_verdict="GO",
+                        last_summary="ok",
+                        last_blocking_findings=(),
+                        last_submodule_shas={},
+                        codex_home_key=key,
+                    ),
+                )
+
+            _save(live_explicit_wt, "HEAD", explicit_key)
+            _save(live_legacy_wt, "legacy-branch", "")
+            # Write deleted_wt session directly so save_review_session orphan pruning doesn't remove it first.
+            deleted_session_file = (
+                common_dir
+                / "the-guard-sessions"
+                / f"{review_session.worktree_session_key(deleted_wt, 'gone')}.json"
+            )
+            deleted_session_file.write_text(
+                json.dumps(
+                    {
+                        "schema": review_session.SESSION_SCHEMA,
+                        "worktree_path": str(deleted_wt),
+                        "branch": "gone",
+                        "merge_base": "1" * 40,
+                        "provider": "codex",
+                        "session_id": "sid-gone",
+                        "last_head_sha": "2" * 40,
+                        "last_patch_digest": "3" * 40,
+                        "last_verdict": "GO",
+                        "last_summary": "ok",
+                        "last_blocking_findings": [],
+                        "last_submodule_shas": {},
+                        "codex_home_key": deleted_key,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            homes_root = common_dir / "the-guard-codex-homes"
+            homes_root.mkdir(parents=True, exist_ok=True)
+            old_mtime = 1_600_000_000
+            for key in (explicit_key, legacy_key, deleted_key, unreferenced_key):
+                d = homes_root / key
+                d.mkdir()
+                (d / "sessions").mkdir()
+                (d / "tmp").mkdir()
+                (d / "tmp/scratch.txt").write_text("temp", encoding="utf-8")
+                os.utime(d, (old_mtime, old_mtime))
+
+            with isolated_codex_home(common_dir, worktree_path=current_wt, branch="main", env=env) as current_home:
+                self.assertTrue(current_home.is_dir())
+                # Active existing-worktree sessions survive >24h expiry, tmp/ cleaned, mtime preserved.
+                for protected_key in (explicit_key, legacy_key):
+                    pdir = homes_root / protected_key
+                    self.assertTrue(pdir.is_dir(), protected_key)
+                    self.assertTrue((pdir / "sessions").is_dir())
+                    self.assertFalse((pdir / "tmp").exists())
+                    self.assertEqual(int(pdir.stat().st_mtime), old_mtime)
+                # Deleted-worktree session home and unreferenced expired home are evicted.
+                self.assertFalse((homes_root / deleted_key).exists())
+                self.assertFalse((homes_root / unreferenced_key).exists())
+
+    def test_codex_home_key_validation_rejects_invalid_and_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            common_dir = tmp / "common"
+            common_dir.mkdir()
+            wt = tmp / "wt"
+            wt.mkdir()
+            src_home = tmp / "source-codex"
+            src_home.mkdir()
+            (src_home / "auth.json").write_text("{}", encoding="utf-8")
+            env = {"CODEX_HOME": str(src_home)}
+
+            for bad_key in ("../escape", "0123456789ABCDEF", "short", "0123456789abcdef\n", "not-a-hex-key!!!"):
+                with self.subTest(bad_key=bad_key):
+                    sessions_dir = common_dir / "the-guard-sessions"
+                    sessions_dir.mkdir(parents=True, exist_ok=True)
+                    key = review_session.worktree_session_key(wt, "topic")
+                    (sessions_dir / f"{key}.json").write_text(
+                        json.dumps(
+                            {
+                                "schema": review_session.SESSION_SCHEMA,
+                                "worktree_path": str(wt),
+                                "branch": "topic",
+                                "merge_base": "1" * 40,
+                                "provider": "codex",
+                                "session_id": "sid-1",
+                                "last_head_sha": "2" * 40,
+                                "last_patch_digest": "3" * 40,
+                                "last_verdict": "GO",
+                                "last_summary": "ok",
+                                "last_blocking_findings": [],
+                                "last_submodule_shas": {},
+                                "codex_home_key": bad_key,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    loaded = review_session.load_review_session(common_dir, wt, "topic")
+                    self.assertIsNotNone(loaded)
+                    assert loaded is not None
+                    self.assertEqual(loaded.codex_home_key, "")
+
+                    expected_home = (
+                        common_dir
+                        / "the-guard-codex-homes"
+                        / codex_isolation_scope_key(wt, "topic", env)
+                    )
+                    with isolated_codex_home(
+                        common_dir, worktree_path=wt, branch="topic", env=env, scope_key=bad_key
+                    ) as resolved_home:
+                        self.assertEqual(resolved_home, expected_home)
+
+    def test_codex_multihop_resume_across_detached_head_and_legacy_session_preserves_codex_home(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo, _ = self._init_repo(tmp / "repo")
+            (repo / "services").mkdir()
+            (repo / "services/example.py").write_text("value = 1\n", encoding="utf-8")
+            _git(repo, "add", "services/example.py")
+            _git(repo, "commit", "-m", "round 1 change")
+
+            src_home = tmp / "source-codex"
+            src_home.mkdir()
+            (src_home / "auth.json").write_text("{}", encoding="utf-8")
+            fake_bin = tmp / "bin"
+            homes_log = tmp / "codex-homes.jsonl"
+            _write_exec(
+                fake_bin / "codex",
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, subprocess, sys\n"
+                "if '--version' in sys.argv: print('codex test'); raise SystemExit(0)\n"
+                "codex_home = pathlib.Path(os.environ['CODEX_HOME'])\n"
+                "sessions_dir = codex_home / 'sessions'\n"
+                "sessions_dir.mkdir(parents=True, exist_ok=True)\n"
+                "is_resume = 'resume' in sys.argv\n"
+                "if is_resume:\n"
+                "    sid = sys.argv[-2]\n"
+                "    if not (sessions_dir / f'{sid}.jsonl').is_file():\n"
+                "        sys.stderr.write(f'Error: no rollout found for thread id {sid}\\n')\n"
+                "        raise SystemExit(1)\n"
+                "else:\n"
+                "    sid = 'codex-thread-001'\n"
+                "    (sessions_dir / f'{sid}.jsonl').write_text('rollout\\n', encoding='utf-8')\n"
+                "with open(os.environ['HOMES_LOG'], 'a', encoding='utf-8') as fp:\n"
+                "    fp.write(json.dumps({'resume': is_resume, 'codex_home': str(codex_home), 'sid': sid}) + '\\n')\n"
+                "verdict = os.environ.get('FAKE_VERDICT', 'NO-GO')\n"
+                "findings = [] if verdict == 'GO' else [{'rule_id': 'guard.single-source-of-truth', 'file': 'services/example.py', 'line': 1, 'issue': 'fix me', 'required_fix': 'simplify', 'finding_origin': 'initial_full_scope'}]\n"
+                "print(json.dumps({'type': 'thread.started', 'thread_id': sid}))\n"
+                "out = sys.argv[sys.argv.index('-o') + 1]\n"
+                "json.dump({'verdict': verdict, 'summary': f'review {verdict}', 'blocking_findings': findings, 'reviewed_head_sha': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()}, open(out, 'w'))\n",
+            )
+            base_env = {
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "HOME": str(tmp / "empty-home"),
+                "CODEX_HOME": str(src_home),
+                "THE_GUARD_REVIEW_CONFIG": str(tmp / "review.json"),
+                "HOMES_LOG": str(homes_log),
+            }
+
+            # Round 1 on branch 'topic' (NO-GO, full): establishes CODEX_HOME and persists codex_home_key.
+            r1 = run_architecture_review(repo, explicit_provider="codex", env={**base_env, "FAKE_VERDICT": "NO-GO"})
+            self.assertEqual((r1.verdict, r1.mode, r1.session_id), ("NO-GO", "full", "codex-thread-001"))
+            expected_key = codex_isolation_scope_key(repo, "topic", base_env)
+            expected_home = str(git_common_dir(repo) / "the-guard-codex-homes" / expected_key)
+            s1 = load_review_session(repo, "topic")
+            self.assertIsNotNone(s1)
+            assert s1 is not None
+            self.assertEqual(s1.codex_home_key, expected_key)
+
+            # Round 2 on detached HEAD (topic -> HEAD): resumes in topic's CODEX_HOME and persists codex_home_key.
+            _git(repo, "checkout", "--detach", "HEAD")
+            (repo / "services/example.py").write_text("value = 2\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "detached round 2")
+            r2 = run_architecture_review(repo, explicit_provider="codex", env={**base_env, "FAKE_VERDICT": "NO-GO"})
+            self.assertEqual((r2.verdict, r2.mode, r2.session_id), ("NO-GO", "incremental", "codex-thread-001"))
+            s2 = load_review_session(repo, "HEAD")
+            self.assertIsNotNone(s2)
+            assert s2 is not None
+            self.assertEqual(s2.codex_home_key, expected_key)
+
+            # Round 3 on detached HEAD (HEAD -> HEAD multi-hop): STILL uses topic's CODEX_HOME!
+            (repo / "services/example.py").write_text("value = 3\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "detached round 3")
+            r3 = run_architecture_review(repo, explicit_provider="codex", env={**base_env, "FAKE_VERDICT": "GO"})
+            self.assertEqual((r3.verdict, r3.mode, r3.session_id), ("GO", "incremental", "codex-thread-001"))
+
+            # Verify legacy session JSON without codex_home_key falls back to prior (worktree_path, branch).
+            topic_session_path = (
+                git_common_dir(repo)
+                / "the-guard-sessions"
+                / f"{review_session.worktree_session_key(repo, 'topic')}.json"
+            )
+            head_session_path = (
+                git_common_dir(repo)
+                / "the-guard-sessions"
+                / f"{review_session.worktree_session_key(repo, 'HEAD')}.json"
+            )
+            head_session_path.unlink()
+            legacy_raw = json.loads(topic_session_path.read_text(encoding="utf-8"))
+            legacy_raw.pop("codex_home_key", None)
+            topic_session_path.write_text(json.dumps(legacy_raw), encoding="utf-8")
+            loaded_legacy = load_review_session(repo, "topic")
+            self.assertIsNotNone(loaded_legacy)
+            assert loaded_legacy is not None
+            self.assertEqual(loaded_legacy.codex_home_key, "")
+
+            (repo / "services/example.py").write_text("value = 4\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "detached round 4 from legacy session")
+            r4 = run_architecture_review(repo, explicit_provider="codex", env={**base_env, "FAKE_VERDICT": "GO"})
+            self.assertEqual((r4.verdict, r4.mode, r4.session_id), ("GO", "incremental", "codex-thread-001"))
+            s4 = load_review_session(repo, "HEAD")
+            self.assertIsNotNone(s4)
+            assert s4 is not None
+            self.assertEqual(s4.codex_home_key, expected_key)
+
+            invocations = [json.loads(line) for line in homes_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(invocations), 4)
+            self.assertEqual([item["resume"] for item in invocations], [False, True, True, True])
+            self.assertTrue(all(item["codex_home"] == expected_home for item in invocations))
 
     def test_discover_codex_mcp_servers_from_linked_worktree_layers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3226,8 +3482,8 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             self.assertEqual(prompt.count("## Root architecture & agent instructions: AGENTS.md"), 1)
             self.assertEqual(prompt.count("## Boundary reference: services/a/README.md"), 1)
             self.assertNotIn("## Boundary reference: services/b/README.md", prompt)
-            self.assertIn(f"git show {scope.head_sha}:docs/architecture.md", prompt)
-            self.assertIn("1: # SNAPSHOT ARCHITECTURE", prompt)
+            self.assertIn(f"git show {scope.head_sha}:docs/architecture.md | sed -n '<start>,<end>p'", prompt)
+            self.assertIn("1-2: # SNAPSHOT ARCHITECTURE", prompt)
             self.assertNotIn("x" * 100, prompt)
             self.assertIn("## Architectural & Layer Boundary Integrity", prompt)
             self.assertNotIn("## Unbound Module Topology Guidance", prompt)
@@ -3734,7 +3990,26 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             _git(repo, "add", "README.md")
             _git(repo, "commit", "-m", "topic change")
 
-            # Explicit `--base main` emits a stderr warning without overriding main_branch.
+            # Bare `--main-branch main` / `--base main` emit NO false warning on review CLI
+            # (resolve_base_ref already prefers refs/remotes/origin/main).
+            for subcmd, extra_args in (
+                ("check-push", ["--main-branch", "main"]),
+                ("check-push", ["--base", "main"]),
+                ("run", ["--main-branch", "main"]),
+                ("run", ["--base", "main"]),
+                ("check-push", []),
+                ("check-push", ["--base", "origin/main"]),
+            ):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = review_main(
+                        [subcmd, "--repo-root", str(repo), *extra_args, "--json"],
+                        _from_root_cli=True,
+                    )
+                self.assertEqual(code, 0, (subcmd, extra_args))
+                self.assertEqual(stderr.getvalue(), "", (subcmd, extra_args))
+
+            # Explicit `--base refs/heads/main` DOES warn on stderr without overriding main_branch.
             recorded: list[str] = []
             with patch(
                 "the_guard.review.cli.collect_review_scope",
@@ -3743,22 +4018,12 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                     code = review_main(
-                        ["check-push", "--repo-root", str(repo), "--base", "main", "--json"],
+                        ["check-push", "--repo-root", str(repo), "--base", "refs/heads/main", "--json"],
                         _from_root_cli=True,
                     )
                 self.assertEqual(code, 0)
                 self.assertIn("local branch 'main' is behind 'origin/main'", stderr.getvalue())
                 self.assertIn("--base origin/main", stderr.getvalue())
+                self.assertEqual(json.loads(stdout.getvalue())["status"], "EXEMPT")
                 recorded.append(wrapped_scope.call_args.kwargs["main_branch"])
-            self.assertEqual(recorded, ["main"])
-
-            # Omitting `--base` or passing `--base origin/main` emits no warning.
-            for extra_args in ([], ["--base", "origin/main"]):
-                stdout, stderr = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    code = review_main(
-                        ["check-push", "--repo-root", str(repo), *extra_args, "--json"],
-                        _from_root_cli=True,
-                    )
-                self.assertEqual(code, 0)
-                self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(recorded, ["refs/heads/main"])

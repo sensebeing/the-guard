@@ -23,7 +23,8 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   isolation, batched tree and blob reads (`BaseFileReader` + `tree_entries_map`), batched snapshot
   symlink resolution (`resolve_revision_symlinks`, resolving `120000` link targets without reading
   regular-file bodies), batched safe snapshot reads (`read_repository_files_batch`), stable
-  patch-ID streaming, and changed-line diffs. Snapshot readers reuse their tree inventory across
+  patch-ID streaming, local-vs-origin branch staleness checks (`local_branch_behind_origin`), and
+  changed-line diffs. Snapshot readers reuse their tree inventory across
   preload calls. `policy`, `review/documents`, `review/session`, and `review/prompt` share those
   batched primitives so contract validation, symlink alias resolution, and snapshot body reads stay
   O(1) in Git subprocesses.
@@ -138,7 +139,9 @@ and the selected `model` and `effort` when set. Log retention protects the ten n
 globally, including runs from deleted worktrees, and up to four runs per active worktree
 within seven days of the newest run. Other runs fill the remaining slots in the 30-run
 target. `index.jsonl` rotates at 2 MiB with a single backup.
-Isolated Codex homes remove `tmp/` and retain active session data.
+Isolated Codex homes remove `tmp/`, retain up to 32 sessions, and protect rollout directories
+referenced by retained sessions whose worktrees still exist on disk (carrying `codex_home_key`
+across detached-`HEAD` and branch-rename incremental resumes).
 
 Policy meanings live in the installed rule Markdown, not duplicate Python rule dictionaries.
 Discovery reports observed structure; it never grants ownership or changes declared constraints.
@@ -155,7 +158,9 @@ unrelated modules keep structural fields (`path`, `layer`, `dependencies`, `reti
 directing reviewers not to dump full `.guard/config.json` or `ARCHITECTURE.md`. Root instructions, root `ARCHITECTURE.md` and touched module
 `AGENTS.md` / `CLAUDE.md` have priority with a 60,000 UTF-8 byte per-file limit. Other reference
 documents have a 24,000 UTF-8 byte limit. The document section has a 180,000 UTF-8 byte budget.
-Oversized documents use a heading index with line numbers and a snapshot read command.
+Oversized documents use a heading index with `<start>-<end>` line ranges and bounded `sed -n` /
+`git grep -n` snapshot read commands (directing reviewers not to dump full oversized documents with
+bare `git show`).
 Incremental prompts send prior findings, rebuttal evidence, the verified change, and new or
 changed boundary, architecture blueprint, declared module `role`, applicable policy rule detail
 (`## Updated Policy Rules`), and task blueprint context.
@@ -235,8 +240,11 @@ within a retired path.
 
 Review CLI, `guard check --github-pr`, check-push and protected-push checks read the exact target Git snapshot directly,
 without creating temporary worktrees. Review CLI subcommands (`run`, `check-push`, `probe`, `publish-github`)
-accept `--base` as an alias for `--main-branch`, and warn on stderr without overriding when an
-explicit `--base <ref>` names a local branch strictly behind `origin/<ref>`. When exact
+accept `--base` as an alias for `--main-branch`; because `resolve_base_ref` already prefers
+`refs/remotes/origin/<name>` for bare names, review CLI warns on stderr only when an explicit
+`refs/heads/<name>` override is strictly behind `origin/<name>`, whereas `guard check --base <ref>`
+warns on stderr (preserving `--json` stdout) whenever `<ref>` resolves to a stale local branch behind
+`origin/<name>`. When exact
 `(worktree, branch)` session lookup misses, `engine` falls back via `_find_matching_prior_session`
 (exact `patch_digest` across branch rename/detached `HEAD`, or same-worktree detached-`HEAD`
 overlapping paths) without bypassing contract or delta checks, and receipt resolution runs
