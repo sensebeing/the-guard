@@ -24,6 +24,7 @@ from the_guard.review.prompt import (
     _DocumentBudget,
     _group_entries_into_batches,
     _render_bounded_diff_section,
+    _render_document_or_index,
     _render_scope_manifest_section,
     build_incremental_review_prompt,
     build_review_prompt,
@@ -389,6 +390,43 @@ class LargeDiffTests(ArchitectureReviewTestCase):
             budget.append("界" * 10_000)
         self.assertLessEqual(len("\n".join(budget.render()).encode("utf-8")), 180_000)
         self.assertIn("Document budget exhausted", budget.render()[-1])
+
+    def test_document_index_renders_heading_line_ranges_and_anti_bare_dump_guidance(self):
+        rev = "b" * 40
+        body_lines = [
+            "# Service Guide",
+            "intro line",
+            "## Auth Boundaries",
+            *(f"auth detail {i} " + "x" * 120 for i in range(60)),
+            "## Billing Lifecycle",
+            *(f"billing detail {i} " + "y" * 120 for i in range(60)),
+            "### Nested Subsection Ignored",
+            "tail line",
+        ]
+        body = "\n".join(body_lines) + "\n"
+        rendered = _render_document_or_index(
+            "services/CLAUDE.md",
+            body,
+            rev,
+            max_bytes=4_000,
+            remaining_budget=20_000,
+        )
+        self.assertIsNotNone(rendered)
+        assert rendered is not None
+        self.assertNotIn("Read the complete snapshot", rendered)
+        self.assertIn(f"git show {rev}:services/CLAUDE.md | sed -n '<start>,<end>p'", rendered)
+        self.assertIn(f"git grep -n <term> {rev} -- services/CLAUDE.md", rendered)
+        self.assertIn("do NOT dump the full >4,000-byte document with bare `git show`.", rendered)
+        self.assertIn("1-2: # Service Guide", rendered)
+        self.assertIn("3-63: ## Auth Boundaries", rendered)
+        self.assertIn(f"64-{len(body_lines)}: ## Billing Lifecycle", rendered)
+
+        # Prompt methodology also carries anti-bare-dump guidance.
+        self.write("src/app.py", b"value = 1\n")
+        self.commit("add app")
+        prompt = build_review_prompt(self.repo, collect_review_scope(self.repo))
+        self.assertIn("Never dump >40 KB files bare with `git show`", prompt)
+        self.assertIn("sed -n '<start>,<end>p'", prompt)
 
     def test_bulk_prompt_groups_deletions_keeps_pins_and_bounds_commands(self):
         deleted = [f"docs/plans/retired_{i:03d}.md" for i in range(160)]

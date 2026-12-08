@@ -51,7 +51,7 @@ def should_update_after_review(command: str, exit_code: int | None) -> bool:
 
 
 def _warn_if_explicit_base_behind_origin(root: Path, explicit_base: str | None) -> None:
-    if not explicit_base:
+    if not explicit_base or not explicit_base.startswith("refs/heads/"):
         return
     stale_branch = local_branch_behind_origin(root, explicit_base)
     if stale_branch is not None:

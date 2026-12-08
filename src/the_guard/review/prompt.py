@@ -100,6 +100,7 @@ FIRST map changed files onto the Root Architecture Blueprint, topology.layers, a
 Verify single-owner placement and root-cause simplicity before auditing individual hunks or batches.
 Read every listed production/contract/configuration batch at full depth, then relevant tests and callers.
 Read complete bounded files or combine read-only commands in one shell call rather than repeating 3-5 fragmented sed/awk slices of the same file or running blind whole-repository scans.
+Never dump >40 KB files bare with `git show` or re-run an identical `git show` command; when output is large or truncated, read exact line ranges via `sed -n '<start>,<end>p'` or `git grep -n`.
 {batch_read_instructions}
 Continue after native context compaction, retaining covered batches and findings.
 
@@ -520,23 +521,33 @@ def _render_document_or_index(
     lines = body.splitlines()
     index = [
         f"Document index ({body_size:,} bytes, {len(lines):,} lines).",
-        f"Read the complete snapshot with `git show {shlex.quote(f'{revision}:{path}')}`.",
+        (
+            f"Inspect only the section(s) relevant to the diff using "
+            f"`git show {shlex.quote(f'{revision}:{path}')} | sed -n '<start>,<end>p'` "
+            f"or `git grep -n <term> {shlex.quote(revision)} -- {shlex.quote(path)}`; "
+            f"do NOT dump the full >{max_bytes:,}-byte document with bare `git show`."
+        ),
     ]
     available = min(_MAX_DOCUMENT_INDEX_BYTES, remaining_budget) - _utf8_size("\n".join(index))
     if available < 0:
         return None
-    for number, line in enumerate(lines, start=1):
-        if re.match(r"^#{1,2}\s+\S", line):
-            heading = f"{number}: {line}"
-            encoded_heading = heading.encode("utf-8")
-            heading_size = len(encoded_heading) + 1
-            if heading_size > available:
-                prefix_bytes = available - _utf8_size("…") - 1
-                if prefix_bytes > 0:
-                    index.append(encoded_heading[:prefix_bytes].decode("utf-8", errors="ignore") + "…")
-                break
-            index.append(heading)
-            available -= heading_size
+    headings = [
+        (number, line)
+        for number, line in enumerate(lines, start=1)
+        if re.match(r"^#{1,2}\s+\S", line)
+    ]
+    for idx, (start, line) in enumerate(headings):
+        end = headings[idx + 1][0] - 1 if idx + 1 < len(headings) else len(lines)
+        heading = f"{start}-{end}: {line}"
+        encoded_heading = heading.encode("utf-8")
+        heading_size = len(encoded_heading) + 1
+        if heading_size > available:
+            prefix_bytes = available - _utf8_size("…") - 1
+            if prefix_bytes > 0:
+                index.append(encoded_heading[:prefix_bytes].decode("utf-8", errors="ignore") + "…")
+            break
+        index.append(heading)
+        available -= heading_size
     return "\n".join(index)
 
 

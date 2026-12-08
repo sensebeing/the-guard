@@ -715,6 +715,7 @@ def _invoke_provider(
     mode: str = "full",
     full_review_reason: str = "",
     resume_session_id: str | None = None,
+    codex_home_key: str | None = None,
     prev_head_sha: str | None = None,
     reviewer_note: str = "",
     model: str = "",
@@ -808,6 +809,7 @@ def _invoke_provider(
                 worktree_path=repo_root,
                 branch=branch,
                 env=env,
+                scope_key=codex_home_key,
             ) as isolated_home:
                 schema_file = isolated_home / "review-output-schema.json"
                 out_file = isolated_home / "review-output.json"

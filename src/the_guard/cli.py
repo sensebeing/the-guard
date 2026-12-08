@@ -25,7 +25,12 @@ from .config import (
 )
 from .distill import distill
 from .finding import Finding
-from .git_helpers import changed_files, clean_git_env, resolve_changed_base
+from .git_helpers import (
+    changed_files,
+    clean_git_env,
+    local_branch_behind_origin,
+    resolve_changed_base,
+)
 from .hooks import edit_guard, main_push_gate
 from .init import initialize
 from .policy import PolicyError, load_policy
@@ -296,6 +301,14 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(root, revision=check_revision)
         if args.command == "check":
             load_policy(root, revision=check_revision, config=cfg)
+        if args.command == "check" and args.base is not None and not args.policy_only:
+            stale_branch = local_branch_behind_origin(root, args.base)
+            if stale_branch is not None:
+                print(
+                    f"[the-guard] warning: local branch '{stale_branch}' is behind 'origin/{stale_branch}'; "
+                    f"use '--base origin/{stale_branch}' or omit '--base'.",
+                    file=sys.stderr,
+                )
         base = (
             args.base or cfg.main_branch
             if args.command == "check" and args.policy_only

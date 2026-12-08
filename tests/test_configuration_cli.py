@@ -697,3 +697,44 @@ class ConfigurationTests(unittest.TestCase):
             self.assertIn("display_name:", openai_yaml)
             self.assertIn("default_prompt:", openai_yaml)
 
+    def test_guard_check_warns_when_explicit_local_base_is_behind_origin(self):
+        base = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.git("switch", "-C", "topic")
+
+        # Advance origin/main ahead of local main.
+        self.git("checkout", "--detach", base)
+        self.write("README.md", "# upstream advance\n")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "advance origin/main")
+        origin_head = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", origin_head)
+
+        self.git("switch", "topic")
+        self.write("README.md", "# topic change\n")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "topic change")
+
+        # Explicit `--base main` / `--base refs/heads/main` warn to stderr without corrupting `--json` stdout.
+        for base_arg in ("main", "refs/heads/main"):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = main(["check", "--repo-root", str(self.root), "--base", base_arg, "--json"])
+            self.assertEqual(code, 0)
+            self.assertIn(
+                "[the-guard] warning: local branch 'main' is behind 'origin/main'; "
+                "use '--base origin/main' or omit '--base'.",
+                stderr.getvalue(),
+            )
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["status"], "GO")
+
+        # Omitting `--base`, passing `--base origin/main`, or `--policy-only` stay silent on stderr.
+        for extra_args in ([], ["--base", "origin/main"], ["--base", "main", "--policy-only"]):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = main(["check", "--repo-root", str(self.root), *extra_args, "--json"])
+            self.assertEqual(code, 0, extra_args)
+            self.assertEqual(stderr.getvalue(), "", extra_args)
+            self.assertEqual(json.loads(stdout.getvalue())["status"], "GO")
+
