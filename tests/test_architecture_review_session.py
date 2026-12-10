@@ -42,6 +42,7 @@ from the_guard.review.session import ReviewResult, ReviewRunLogger
 from the_guard.config import GuardConfig, load_config
 from the_guard.hooks import main_push_gate
 from the_guard.policy import Policy, Rule, load_policy
+from the_guard.topology.configured import check_configured
 from architecture_review_support import (
     ArchitectureReviewTestCase,
     _git,
@@ -59,6 +60,13 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
         self.assertTrue(applies({"scope_prefixes": []}, set()))
         self.assertTrue(applies({"scope_prefixes": [""]}, set()))
         self.assertTrue(applies({"scope_prefixes": ["services/a/"]}, {"services/a/module"}))
+        self.assertTrue(applies({"scope_prefixes": ["services/a"]}, {"services/ab"}))
+        self.assertFalse(applies({"scope_prefixes": ["services/a/"]}, {"services/ab"}))
+        self.assertTrue(applies({"scope_prefixes": ["*.py"]}, {"services/a"}))
+        self.assertTrue(applies({"scope_prefixes": ["services/a????.py"]}, {"services/a"}))
+        self.assertFalse(applies({"scope_prefixes": ["services/a????.py"]}, {"services/b"}))
+        self.assertTrue(applies({"scope_prefixes": ["services/a[!b]foo.py"]}, {"services/a"}))
+        self.assertFalse(applies({"scope_prefixes": ["services/a[b-z]foo.py"]}, {"services/a"}))
         self.assertTrue(applies({"scope_prefixes": ["services/[ab]/internal/*.py"]}, {"services/a"}))
         self.assertFalse(applies({"scope_prefixes": ["services/[ab]/internal/*.py"]}, {"services/c"}))
 
@@ -1657,13 +1665,22 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertEqual(downstream, {"services/c"})
             baseline = digest()
 
-            # Unrelated module declarations, neighbour role prose, and one-hop boundary prose stay outside the contract.
+            # Unrelated module declarations, unrelated neighbour edges, neighbour role prose,
+            # and one-hop boundary prose stay outside the contract.
             self.assertEqual(
                 baseline, digest(variant({"services/d": {"layer": "foundation"}}))
             )
             self.assertEqual(
                 baseline,
                 digest(variant({"services/d": {"dependencies": ["services/b"]}})),
+            )
+            self.assertEqual(
+                baseline,
+                digest(variant({"services/b": {"dependencies": ["services/d"]}})),
+            )
+            self.assertEqual(
+                baseline,
+                digest(variant({"services/c": {"dependencies": ["services/a", "services/d"]}})),
             )
             self.assertEqual(
                 baseline, digest(variant({"services/b": {"role": "tighter owner"}}))
@@ -1701,7 +1718,7 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             )
             for upstream_change in (
                 {"layer": "workflow"},
-                {"dependencies": ["services/d"]},
+                {"dependencies": ["services/a"]},
                 {"retired": True},
             ):
                 with self.subTest(upstream_change=upstream_change):
@@ -1710,7 +1727,7 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     )
             for downstream_change in (
                 {"layer": "surface"},
-                {"dependencies": ["services/a", "services/d"]},
+                {"dependencies": []},
                 {"retired": True},
             ):
                 with self.subTest(downstream_change=downstream_change):
@@ -2837,6 +2854,10 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     (repo / "services/c/main.py").write_text("value = 2\n")
                     _git(repo, "commit", "-am", "touch services/c")
                     first = run_architecture_review(repo, env=env, force=True)
+                elif scenario == "neighbour_dependencies":
+                    (repo / "services/b/main.py").write_text("value = 2\n")
+                    _git(repo, "commit", "-am", "touch services/b")
+                    first = run_architecture_review(repo, env=env, force=True)
 
                 _git(repo, "switch", "main")
                 cfg = json.loads((repo / ".guard/config.json").read_text())
@@ -2861,12 +2882,7 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     cfg["topology"]["layers"]["service"] = ["core", "service", "infra"]
                     cfg["topology"]["modules"][0]["layer"] = "infra"
                 elif scenario == "neighbour_dependencies":
-                    cfg["topology"]["modules"].append(
-                        {"path": "services/d", "layer": "core", "role": "d owner", "dependencies": []}
-                    )
-                    (repo / "services/d").mkdir(parents=True)
-                    (repo / "services/d/main.py").write_text("value = 1\n")
-                    cfg["topology"]["modules"][0]["dependencies"] = ["services/d"]
+                    cfg["topology"]["modules"][1]["dependencies"] = []
                 elif scenario == "neighbour_retired":
                     cfg["topology"]["modules"][1]["dependencies"] = []
                     cfg["topology"]["modules"][0]["retired"] = True
@@ -3379,7 +3395,7 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                         elif invariant == "neighbour_layer":
                             next(m for m in c["topology"]["modules"] if m["path"] == "services/b")["layer"] = "service"
                         elif invariant == "neighbour_dependencies":
-                            next(m for m in c["topology"]["modules"] if m["path"] == "services/b")["dependencies"] = ["services/c"]
+                            next(m for m in c["topology"]["modules"] if m["path"] == "services/b")["dependencies"] = ["services/a"]
                         elif invariant == "neighbour_retired":
                             mod_c = next(m for m in c["topology"]["modules"] if m["path"] == "services/c")
                             mod_c["dependencies"] = []
@@ -3598,3 +3614,555 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             reused_despite_stale = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
             self.assertEqual(reused_despite_stale.verdict, "GO")
             self.assertTrue(reused_despite_stale.provider.startswith("reused:"))
+
+    def test_unrelated_upstream_review_selectors_preserve_digests_receipt_and_warm_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, first = self._start_module_review(Path(td), with_downstream=True)
+            prior = load_review_session(repo)
+            assert prior is not None
+
+            _git(repo, "switch", "main")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"] = {
+                "integration_mode": "github-pr",
+                "github_publish_mode": "check-run",
+                "extra_reviewable_paths": ["scripts/check-model-ssot.py"],
+                "reviewable_prefixes": ["ops/"],
+                "blueprint_globs": ["docs/plans/*.md"],
+                "operational_ledgers": ["CHANGELOG.md", "docs/LEDGER.md"],
+                "rule_scope_globs": {"ops": ["ops/**"]},
+            }
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "upstream adds unrelated review selectors")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            rebased = collect_review_scope(repo)
+            rebased_cfg = load_config(repo, revision=rebased.head_sha)
+            rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
+            self.assertEqual(
+                compute_review_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                ),
+                prior.contract_digest,
+            )
+            self.assertEqual(
+                session.compute_session_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                ),
+                prior.session_contract_digest,
+            )
+            carried = resolve_or_carry_forward_receipt(repo, rebased, persist=False)
+            self.assertIsNotNone(carried)
+            reused = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual((reused.verdict, reused.mode), ("GO", "carried-forward"))
+
+            (repo / "services/a/helper.py").write_text("helper = 1\n", encoding="utf-8")
+            _git(repo, "add", "services/a/helper.py")
+            _git(repo, "commit", "-m", "follow-up edit in services/a")
+            second = run_architecture_review(repo, env=env)
+            meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual((second.verdict, second.mode, meta["full_review_reason"]), ("GO", "incremental", ""))
+            self.assertEqual(second.session_id, first.session_id)
+
+    def test_upstream_review_selector_newly_covering_branch_file_forces_full_review(self) -> None:
+        for variant in (
+            "extra_reviewable_paths",
+            "blueprint_globs",
+            "referenced_blueprint",
+            "symlink_blueprint",
+        ):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as td:
+                repo, env, _ = self._start_module_review(Path(td))
+                cfg_path = repo / ".guard/config.json"
+                if variant == "blueprint_globs":
+                    _git(repo, "switch", "main")
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    cfg["review"] = {"extra_reviewable_paths": ["docs/spec.md"]}
+                    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                    _git(repo, "commit", "-am", "make docs/spec.md reviewable but not a blueprint")
+                    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo, "switch", "topic")
+                    _git(repo, "rebase", "main")
+                    (repo / "docs/spec.md").write_text("# Spec\nKeep single owner.\n", encoding="utf-8")
+                    _git(repo, "add", "docs/spec.md")
+                    _git(repo, "commit", "-m", "add docs/spec.md on branch")
+                elif variant == "referenced_blueprint":
+                    _git(repo, "switch", "main")
+                    (repo / "docs/design.md").write_text("# Design\nSingle writer invariant.\n", encoding="utf-8")
+                    _git(repo, "add", "docs/design.md")
+                    _git(repo, "commit", "-m", "add existing design doc on main")
+                    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo, "switch", "topic")
+                    _git(repo, "rebase", "main")
+                    (repo / "notes.md").write_text("Follows docs/design.md.\n", encoding="utf-8")
+                    _git(repo, "add", "notes.md")
+                    _git(repo, "commit", "-m", "add notes referencing unchanged design doc")
+                elif variant == "symlink_blueprint":
+                    _git(repo, "switch", "main")
+                    (repo / "docs/plan-source.txt").write_text("Initial symlinked plan.\n", encoding="utf-8")
+                    (repo / "docs/plan.md").symlink_to("plan-source.txt")
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    cfg["review"] = {"extra_reviewable_paths": ["docs/plan-source.txt"]}
+                    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                    _git(repo, "add", "docs/plan-source.txt", "docs/plan.md", ".guard/config.json")
+                    _git(repo, "commit", "-m", "add symlinked plan target reviewable without blueprint_globs")
+                    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+                    _git(repo, "switch", "topic")
+                    _git(repo, "rebase", "main")
+                    (repo / "docs/plan-source.txt").write_text("Updated symlinked plan.\n", encoding="utf-8")
+                    _git(repo, "commit", "-am", "edit symlinked plan target on branch")
+                else:
+                    (repo / "scripts").mkdir(exist_ok=True)
+                    (repo / "scripts/custom.txt").write_text("opaque config\n", encoding="utf-8")
+                    _git(repo, "add", "scripts/custom.txt")
+                    _git(repo, "commit", "-m", "modify previously non-reviewable file")
+
+                first = run_architecture_review(repo, env=env, force=True)
+                self.assertEqual((first.verdict, first.mode), ("GO", "full"))
+                prior = load_review_session(repo)
+                assert prior is not None
+                self.assertEqual(prior.task_blueprint_anchors, {})
+
+                _git(repo, "switch", "main")
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                review_cfg = dict(cfg.get("review", {}))
+                if variant == "extra_reviewable_paths":
+                    review_cfg["extra_reviewable_paths"] = ["scripts/custom.txt"]
+                elif variant == "referenced_blueprint":
+                    review_cfg["blueprint_globs"] = ["docs/design.md"]
+                elif variant == "symlink_blueprint":
+                    review_cfg["blueprint_globs"] = ["docs/plan.md"]
+                else:
+                    review_cfg["blueprint_globs"] = ["docs/*.md"]
+                cfg["review"] = review_cfg
+                cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                _git(repo, "commit", "-am", f"upstream widens {variant} to cover branch file")
+                _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+                _git(repo, "switch", "topic")
+                _git(repo, "rebase", "main")
+                rebased = collect_review_scope(repo)
+                rebased_cfg = load_config(repo, revision=rebased.head_sha)
+                rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
+                self.assertNotEqual(
+                    compute_review_contract_digest(
+                        rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                    ),
+                    prior.contract_digest,
+                )
+                self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased))
+                second = run_architecture_review(repo, env=env)
+                meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+                self.assertEqual((second.mode, meta["full_review_reason"]), ("full", "contract_changed"))
+                self.assertEqual(meta["contract_change_causes"], [".guard/config.json"])
+                updated_session = load_review_session(repo)
+                assert updated_session is not None
+                if variant == "referenced_blueprint":
+                    self.assertIn("docs/design.md", updated_session.task_blueprint_anchors)
+                    self.assertIn("Single writer invariant.", Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text())
+                elif variant == "symlink_blueprint":
+                    self.assertIn("docs/plan.md", updated_session.task_blueprint_anchors)
+                    self.assertIn("Updated symlinked plan.", Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text())
+
+    def test_upstream_blueprint_globs_over_historical_retained_reference_invalidates_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            cfg_path = repo / ".guard/config.json"
+            _git(repo, "switch", "main")
+            (repo / "docs/design.md").write_text("# Design\nHistorical single writer invariant.\n", encoding="utf-8")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"] = {"blueprint_globs": ["docs/plans/*.md"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", "docs/design.md", ".guard/config.json")
+            _git(repo, "commit", "-m", "configure plans blueprint glob and existing design doc")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "docs/plans").mkdir(parents=True)
+            (repo / "docs/plans/feature.md").write_text(
+                "# Feature Plan\nMust satisfy docs/design.md.\n", encoding="utf-8"
+            )
+            _git(repo, "add", "docs/plans/feature.md")
+            _git(repo, "commit", "-m", "round 1 plan references docs/design.md")
+            round1 = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((round1.verdict, round1.mode), ("GO", "full"))
+
+            # Round 2 removes the mention of docs/design.md while keeping docs/plans/feature.md modified.
+            (repo / "docs/plans/feature.md").write_text(
+                "# Feature Plan\nRevised without explicit design link.\n", encoding="utf-8"
+            )
+            _git(repo, "commit", "-am", "round 2 removes explicit link to docs/design.md")
+            round2 = run_architecture_review(repo, env=env)
+            self.assertEqual((round2.verdict, round2.mode), ("GO", "incremental"))
+            prior = load_review_session(repo)
+            assert prior is not None
+            self.assertIn("docs/plans/feature.md", prior.task_blueprint_anchors)
+            self.assertNotIn("docs/design.md", prior.task_blueprint_anchors)
+
+            # Upstream widens blueprint_globs to include docs/design.md, which only appears in Round 1's body.
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["blueprint_globs"] = ["docs/plans/*.md", "docs/design.md"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "upstream enables blueprint discovery for docs/design.md")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            rebased = collect_review_scope(repo)
+            rebased_cfg = load_config(repo, revision=rebased.head_sha)
+            rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
+            self.assertNotEqual(
+                compute_review_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                ),
+                prior.contract_digest,
+            )
+            self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased))
+            round3 = run_architecture_review(repo, env=env)
+            meta = json.loads(Path(round3.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual((round3.mode, meta["full_review_reason"]), ("full", "contract_changed"))
+            self.assertEqual(meta["contract_change_causes"], [".guard/config.json"])
+            updated = load_review_session(repo)
+            assert updated is not None
+            self.assertIn("docs/design.md", updated.task_blueprint_anchors)
+            self.assertIn(
+                "Historical single writer invariant.",
+                Path(round3.log_path.replace(".events.jsonl", ".prompt.md")).read_text(),
+            )
+
+    def test_exclusive_sql_owners_scoped_vs_global_invalidation(self) -> None:
+        for case, table, rule, should_invalidate in (
+            (
+                "unrelated_scoped",
+                "c_ledger",
+                {"table": "c_ledger", "owners": ["services/c/main.py"], "scope_prefixes": ["services/c/"]},
+                False,
+            ),
+            (
+                "global_unscoped",
+                "shared_ledger",
+                {"table": "shared_ledger", "owners": ["services/c/main.py"]},
+                True,
+            ),
+            (
+                "touched_scoped",
+                "a_ledger",
+                {"table": "a_ledger", "owners": ["services/b/main.py"], "scope_prefixes": ["services/a/"]},
+                True,
+            ),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                repo, env, _ = self._start_module_review(Path(td), with_downstream=True)
+                # Put real SQL on an unchanged line 1 on main, and only modify line 2 on topic,
+                # proving static enforcement and review contract hashing agree on applicability.
+                _git(repo, "switch", "main")
+                (repo / "services/a/main.py").write_text(
+                    f'EXISTING_SQL = "SELECT * FROM {table}"\nvalue = 1\n',
+                    encoding="utf-8",
+                )
+                _git(repo, "commit", "-am", f"baseline sql referencing {table} in services/a")
+                _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+                _git(repo, "switch", "topic")
+                _git(repo, "reset", "--hard", "main")
+                (repo / "services/a/main.py").write_text(
+                    f'EXISTING_SQL = "SELECT * FROM {table}"\nvalue = 2\n',
+                    encoding="utf-8",
+                )
+                _git(repo, "commit", "-am", "touch only line 2 in services/a")
+                first = run_architecture_review(repo, env=env, force=True)
+                self.assertEqual((first.verdict, first.mode), ("GO", "full"))
+                prior = load_review_session(repo)
+                assert prior is not None
+
+                _git(repo, "switch", "main")
+                cfg_path = repo / ".guard/config.json"
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg["topology"]["exclusive_sql_owners"] = [rule]
+                cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                _git(repo, "commit", "-am", f"upstream adds {case} exclusive_sql_owners")
+                _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+                _git(repo, "switch", "topic")
+                _git(repo, "rebase", "main")
+                rebased = collect_review_scope(repo)
+                rebased_cfg = load_config(repo, revision=rebased.head_sha)
+                rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
+                a_text = (repo / "services/a/main.py").read_text(encoding="utf-8")
+                # Deterministic checker (whole-file) agrees exactly with review applicability.
+                static_findings = check_configured("services/a/main.py", a_text, None, None, rebased_cfg)
+                self.assertEqual(bool(static_findings), should_invalidate)
+                # Changed-line static check on line 2 does not catch unchanged line 1 SQL,
+                # so review contract invalidation is what protects applicable rules.
+                self.assertEqual(
+                    check_configured("services/a/main.py", a_text, a_text, {2}, rebased_cfg),
+                    [],
+                )
+
+                curr_contract = compute_review_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                )
+                curr_session = session.compute_session_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                )
+                if not should_invalidate:
+                    self.assertEqual(curr_contract, prior.contract_digest)
+                    self.assertEqual(curr_session, prior.session_contract_digest)
+                    carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+                    self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
+                    (repo / "services/a/main.py").write_text(
+                        f'EXISTING_SQL = "SELECT * FROM {table}"\nvalue = 3\n',
+                        encoding="utf-8",
+                    )
+                    _git(repo, "commit", "-am", "follow-up edit in services/a")
+                    second = run_architecture_review(repo, env=env)
+                    self.assertEqual((second.verdict, second.mode, second.session_id), ("GO", "incremental", first.session_id))
+                else:
+                    self.assertNotEqual(curr_contract, prior.contract_digest)
+                    if case == "global_unscoped":
+                        self.assertNotEqual(curr_session, prior.session_contract_digest)
+                    self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased))
+                    second = run_architecture_review(repo, env=env)
+                    meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+                    self.assertEqual((second.mode, meta["full_review_reason"]), ("full", "contract_changed"))
+                    self.assertIn(table, Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text())
+
+    def test_exclusive_sql_owners_no_trailing_slash_prefix_matches_sibling_module_everywhere(self) -> None:
+        for prefix, target_mod, target_file, should_invalidate in (
+            ("services/a", "services/ab", "services/ab/main.py", True),
+            ("services/a/", "services/ab", "services/ab/main.py", False),
+            ("services/a????.py", "services/a", "services/a/foo.py", True),
+            ("services/a[b-z]???.py", "services/a", "services/a/foo.py", False),
+        ):
+            with self.subTest(prefix=prefix, target_file=target_file), tempfile.TemporaryDirectory() as td:
+                repo, env, _ = self._start_module_review(Path(td), with_downstream=False)
+                _git(repo, "switch", "main")
+                cfg_path = repo / ".guard/config.json"
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if target_mod == "services/ab":
+                    cfg["topology"]["modules"].append({"path": "services/ab", "role": "sibling ab owner"})
+                    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                    (repo / "services/ab").mkdir(parents=True)
+                    (repo / "services/ab/CLAUDE.md").write_text("ab owner\n", encoding="utf-8")
+                (repo / target_file).write_text(
+                    'EXISTING_SQL = "SELECT * FROM ab_ledger"\nvalue = 1\n',
+                    encoding="utf-8",
+                )
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", f"add {target_file} with unchanged sql on line 1")
+                _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+                _git(repo, "switch", "topic")
+                _git(repo, "reset", "--hard", "main")
+                (repo / target_file).write_text(
+                    'EXISTING_SQL = "SELECT * FROM ab_ledger"\nvalue = 2\n',
+                    encoding="utf-8",
+                )
+                _git(repo, "commit", "-am", f"touch only line 2 in {target_file}")
+                first = run_architecture_review(repo, env=env, force=True)
+                self.assertEqual((first.verdict, first.mode), ("GO", "full"))
+                prior = load_review_session(repo)
+                assert prior is not None
+
+                _git(repo, "switch", "main")
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                rule = {
+                    "table": "ab_ledger",
+                    "owners": ["services/a/owner.py"],
+                    "scope_prefixes": [prefix],
+                }
+                cfg["topology"]["exclusive_sql_owners"] = [rule]
+                cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                _git(repo, "commit", "-am", f"upstream adds exclusive_sql_owners with scope_prefixes=[{prefix}]")
+                _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+                _git(repo, "switch", "topic")
+                _git(repo, "rebase", "main")
+                rebased = collect_review_scope(repo)
+                rebased_cfg = load_config(repo, revision=rebased.head_sha)
+                rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
+                file_text = (repo / target_file).read_text(encoding="utf-8")
+                self.assertEqual(
+                    bool(check_configured(target_file, file_text, None, None, rebased_cfg)),
+                    should_invalidate,
+                )
+                self.assertEqual(
+                    check_configured(target_file, file_text, file_text, {2}, rebased_cfg),
+                    [],
+                )
+                self.assertEqual(session.rule_applies_to_modules(rule, {target_mod}), should_invalidate)
+
+                curr_contract = compute_review_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                )
+                if should_invalidate:
+                    self.assertNotEqual(curr_contract, prior.contract_digest)
+                    self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased))
+                    second = run_architecture_review(repo, env=env)
+                    meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+                    self.assertEqual((second.mode, meta["full_review_reason"]), ("full", "contract_changed"))
+                    self.assertIn("ab_ledger", Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text())
+                else:
+                    self.assertEqual(curr_contract, prior.contract_digest)
+                    carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+                    self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
+
+    def test_branch_review_selector_edit_rebase_preserves_delta_equality_and_restarts_on_self_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            cfg_path = repo / ".guard/config.json"
+            branch_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            branch_cfg["review"] = {"extra_reviewable_paths": ["scripts/branch-tool.txt"]}
+            cfg_path.write_text(json.dumps(branch_cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "branch adds own extra_reviewable_paths")
+            first = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((first.verdict, first.mode), ("GO", "full"))
+            prior = load_review_session(repo)
+            assert prior is not None
+
+            _git(repo, "switch", "main")
+            main_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            main_cfg["review"] = {"extra_reviewable_paths": ["scripts/upstream-tool.txt"]}
+            cfg_path.write_text(json.dumps(main_cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "upstream adds unrelated extra_reviewable_paths")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            merged_cfg = json.loads(json.dumps(main_cfg))
+            merged_cfg["review"]["extra_reviewable_paths"] = [
+                "scripts/upstream-tool.txt",
+                "scripts/branch-tool.txt",
+            ]
+            self._rebase_topic_resolving_config(repo, merged_cfg)
+            rebased = collect_review_scope(repo)
+
+            self.assertTrue(
+                session.branch_config_delta_equal(
+                    repo, first.merge_base, first.head_sha, rebased.merge_base, rebased.head_sha
+                )
+            )
+            rebased_cfg = load_config(repo, revision=rebased.head_sha)
+            rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
+            self.assertEqual(
+                compute_review_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                ),
+                prior.contract_digest,
+            )
+            carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
+
+            (repo / "services/a/main.py").write_text("value = 3\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "follow-up code edit after config rebase")
+            warm = run_architecture_review(repo, env=env)
+            self.assertEqual((warm.verdict, warm.mode, warm.session_id), ("GO", "incremental", first.session_id))
+            warm_prompt = Path(warm.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertNotIn("`.guard/config.json`", warm_prompt.split("Incremental files", 1)[1].splitlines()[0])
+
+            # Branch altering its own review selectors in a subsequent commit fails closed to full.
+            merged_cfg["review"]["extra_reviewable_paths"].append("scripts/branch-second.txt")
+            cfg_path.write_text(json.dumps(merged_cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "branch changes own extra_reviewable_paths")
+            self.assertIsNone(resolve_or_carry_forward_receipt(repo, collect_review_scope(repo)))
+            restarted = run_architecture_review(repo, env=env)
+            meta = json.loads(Path(restarted.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual((restarted.mode, meta["full_review_reason"]), ("full", "contract_changed"))
+
+    def test_downstream_neighbour_unrelated_edge_preserves_receipt_and_warm_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td), with_downstream=True)
+            _git(repo, "switch", "main")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["layers"] = {"core": ["core"], "service": ["core", "service"], "tool": ["core", "service", "tool"]}
+            for mod in cfg["topology"]["modules"]:
+                mod["layer"] = "core" if mod["path"] == "services/b" else "service"
+            cfg["topology"]["modules"].append(
+                {"path": "services/d", "layer": "core", "role": "shared helper", "dependencies": []}
+            )
+            (repo / "services/d").mkdir(parents=True)
+            (repo / "services/d/main.py").write_text("value = 1\n", encoding="utf-8")
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add layers and unrelated services/d")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            first = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((first.verdict, first.mode), ("GO", "full"))
+            prior = load_review_session(repo)
+            assert prior is not None
+
+            # 1) Downstream neighbour services/c adds dependency on unrelated services/d -> preserved.
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            next(m for m in cfg["topology"]["modules"] if m["path"] == "services/c")["dependencies"] = [
+                "services/a",
+                "services/d",
+            ]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "downstream neighbour adds unrelated edge to services/d")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            rebased = collect_review_scope(repo)
+            rebased_cfg = load_config(repo, revision=rebased.head_sha)
+            rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
+            self.assertEqual(
+                compute_review_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                ),
+                prior.contract_digest,
+            )
+            self.assertEqual(
+                session.compute_session_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                ),
+                prior.session_contract_digest,
+            )
+            carried = run_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual((carried.verdict, carried.mode), ("GO", "carried-forward"))
+
+            (repo / "services/a/main.py").write_text("value = 3\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "follow-up edit in services/a")
+            warm = run_architecture_review(repo, env=env)
+            self.assertEqual((warm.verdict, warm.mode, warm.session_id), ("GO", "incremental", first.session_id))
+
+            # 2) Removing edge pointing to touched, changing neighbour layer, or retiring neighbour invalidates.
+            stable_main = _git(repo, "rev-parse", "main")
+            stable_topic = _git(repo, "rev-parse", "HEAD")
+            stable_session = load_review_session(repo)
+            assert stable_session is not None
+            for mutation in ("drop_touched_edge", "change_layer", "retire_downstream"):
+                with self.subTest(mutation=mutation):
+                    save_review_session(repo, stable_session)
+                    _git(repo, "switch", "main")
+                    _git(repo, "reset", "--hard", stable_main)
+                    c = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    mod_c = next(m for m in c["topology"]["modules"] if m["path"] == "services/c")
+                    if mutation == "drop_touched_edge":
+                        mod_c["dependencies"] = ["services/d"]
+                    elif mutation == "change_layer":
+                        mod_c["layer"] = "tool"
+                    elif mutation == "retire_downstream":
+                        mod_c["dependencies"] = []
+                        mod_c["retired"] = True
+                    cfg_path.write_text(json.dumps(c, indent=2) + "\n", encoding="utf-8")
+                    _git(repo, "commit", "-am", f"upstream {mutation}")
+                    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+                    _git(repo, "switch", "topic")
+                    _git(repo, "reset", "--hard", stable_topic)
+                    _git(repo, "rebase", "main")
+                    inv_scope = collect_review_scope(repo)
+                    self.assertIsNone(resolve_or_carry_forward_receipt(repo, inv_scope, persist=False))
+                    res = run_architecture_review(repo, env=env)
+                    meta = json.loads(Path(res.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+                    self.assertEqual((res.mode, meta["full_review_reason"]), ("full", "contract_changed"))

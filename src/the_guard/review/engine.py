@@ -17,7 +17,12 @@ from ..config import GuardConfig, load_config
 from ..git_helpers import clean_git_env
 from ..policy import Policy, load_policy
 from .contract import ReviewOutput, ReviewScope, validate_review_output
-from .documents import resolve_scope_modules, resolved_document_paths
+from .documents import (
+    effective_task_blueprint_paths,
+    merge_task_blueprint_anchors,
+    resolve_scope_modules,
+    resolved_document_paths,
+)
 from .prompt import (
     _PriorModuleContextUnavailable,
     _sanitize_reviewer_note,
@@ -157,6 +162,28 @@ def _session_contract_changed(
         )
     except (OSError, RuntimeError, ValueError, CalledProcessError):
         # An unavailable historical contract cannot establish safe continuation.
+        return True
+
+    prior_changed = set(prior_scope.changed_files)
+    if (set(scope.reviewable_files) - set(prior_scope.reviewable_files)) & prior_changed:
+        return True
+    pinned_anchors = merge_task_blueprint_anchors(
+        prior_session.task_blueprint_anchors, scope.task_blueprint_anchors
+    )
+    try:
+        curr_blueprints = set(
+            effective_task_blueprint_paths(
+                repo_root, scope, config, retained_anchors=pinned_anchors
+            )
+        )
+        curr_under_prior_config = set(
+            effective_task_blueprint_paths(
+                repo_root, scope, prior_config, retained_anchors=pinned_anchors
+            )
+        )
+    except (OSError, RuntimeError, ValueError, CalledProcessError):
+        return True
+    if curr_blueprints - curr_under_prior_config:
         return True
 
     same_merge_base = prior_merge_base == scope.merge_base

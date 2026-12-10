@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import fnmatch
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -37,6 +37,84 @@ def in_scope(path: str, prefixes: Sequence[str]) -> bool:
     return any(
         path.startswith(prefix) or fnmatch.fnmatchcase(path, prefix)
         for prefix in prefixes
+    )
+
+
+def rule_in_scope(path: str, rule: Mapping[str, Any]) -> bool:
+    """Return whether a configured topology rule's ``scope_prefixes`` match ``path``."""
+    return in_scope(path, rule.get("scope_prefixes") or [""])
+
+
+def rule_applies_to_modules(rule: Mapping[str, Any], modules: Collection[str]) -> bool:
+    """Conservatively project ``rule_in_scope`` applicability onto declared module roots."""
+    prefixes = tuple(rule.get("scope_prefixes", ()))
+    return not prefixes or "" in prefixes or any(
+        _scope_overlaps_module(prefix, module) for prefix in prefixes for module in modules
+    )
+
+
+@lru_cache(maxsize=256)
+def _fnmatch_tokens(pattern: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if not tokens or tokens[-1] != "*":
+                tokens.append("*")
+            i += 1
+            continue
+        if ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "!":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j < n:
+                tokens.append(pattern[i : j + 1])
+                i = j + 1
+                continue
+        tokens.append(ch)
+        i += 1
+    return tuple(tokens)
+
+
+def _fnmatch_matches_prefix(target: str, pattern: str) -> bool:
+    """Return whether any path starting with ``target`` can match ``pattern``."""
+    tokens = _fnmatch_tokens(pattern)
+    states: set[int] = {0}
+    for ch in target:
+        next_states: set[int] = set()
+        pending = list(states)
+        while pending:
+            idx = pending.pop()
+            if idx >= len(tokens):
+                continue
+            tok = tokens[idx]
+            if tok == "*":
+                next_states.add(idx)
+                if idx + 1 not in states:
+                    states.add(idx + 1)
+                    pending.append(idx + 1)
+            elif tok == "?" or (len(tok) == 1 and tok == ch) or (
+                len(tok) > 1 and fnmatch.fnmatchcase(ch, tok)
+            ):
+                next_states.add(idx + 1)
+        if not next_states:
+            return False
+        states = next_states
+    return True
+
+
+def _scope_overlaps_module(prefix: str, module: str) -> bool:
+    if module.startswith(prefix) or prefix.startswith(module + "/"):
+        return True
+    if not any(character in prefix for character in "*?["):
+        return False
+    return fnmatch.fnmatchcase(module, prefix) or _fnmatch_matches_prefix(
+        module + "/", prefix
     )
 
 
@@ -124,7 +202,7 @@ def check_configured(
     exclusive_rules = [
         rule
         for rule in topology.get("exclusive_sql_owners", [])
-        if path not in rule["owners"]
+        if path not in rule["owners"] and rule_in_scope(path, rule)
     ]
     if exclusive_rules:
         text_lower = _normalize_sql_search_text(text)
@@ -157,7 +235,7 @@ def check_configured(
     if isinstance(retired, dict):
         retired = [retired]
     for rule in retired:
-        if not in_scope(path, rule.get("scope_prefixes", [""])):
+        if not rule_in_scope(path, rule):
             continue
         rule_id = rule.get("rule_id", prefix + "data-modeling")
         touched_lines = [
@@ -200,7 +278,7 @@ def check_configured(
     forbidden_rules = [
         rule
         for rule in topology.get("forbidden_patterns", [])
-        if in_scope(path, rule.get("scope_prefixes", [""]))
+        if rule_in_scope(path, rule)
     ]
     if forbidden_rules:
         if changed_lines is None:
@@ -254,7 +332,7 @@ def check_configured(
         )
     )
     for rule in topology.get("forbidden_imports", []):
-        if not in_scope(path, rule.get("scope_prefixes", [""])):
+        if not rule_in_scope(path, rule):
             continue
         forbidden = rule["imports"]
         rule_id = rule.get("rule_id", prefix + "service-boundaries")

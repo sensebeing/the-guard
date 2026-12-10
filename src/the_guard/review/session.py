@@ -30,6 +30,7 @@ from ..git_helpers import (
     resolve_revision_symlinks,
 )
 from ..policy import Policy, Rule
+from ..topology.configured import rule_applies_to_modules
 from .contract import (
     PROMPT_SKILL_PATH_MARKERS,
     REVIEW_CONTRACT_VERSION,
@@ -41,6 +42,7 @@ from .documents import (
     architecture_blueprint_paths,
     boundary_document_paths,
     contract_document_paths,
+    effective_task_blueprint_paths,
     existing_document_paths,
     normalize_task_blueprint_anchors,
     read_document,
@@ -61,7 +63,28 @@ MAX_RETAINED_SESSIONS = 32
 MAX_RETAINED_RECEIPTS = 200
 _CODEX_HOME_KEY_RE = re.compile(r"[0-9a-f]{16}")
 _LOGGER = logging.getLogger(__name__)
-_SCOPED_RULE_KEYS = ("retired_tables", "forbidden_patterns", "forbidden_imports")
+_SCOPED_RULE_KEYS = (
+    "retired_tables",
+    "forbidden_patterns",
+    "forbidden_imports",
+    "exclusive_sql_owners",
+)
+_REVIEW_SELECTOR_KEYS = frozenset({
+    "integration_mode",
+    "github_publish_mode",
+    "reviewable_extensions",
+    "reviewable_prefixes",
+    "extra_reviewable_paths",
+    "service_config_roots",
+    "blueprint_globs",
+    "operational_ledgers",
+    "rule_scope_globs",
+})
+_EMPTY_DEFAULT_LIST_REVIEW_SELECTORS = frozenset({
+    "extra_reviewable_paths",
+    "reviewable_prefixes",
+    "blueprint_globs",
+})
 _FRONTEND_EXTENSIONS = frozenset({
     ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
     ".swift", ".kt", ".kts",
@@ -130,26 +153,6 @@ def _snapshot_document_bodies(
     return documents
 
 
-def rule_applies_to_modules(rule: Mapping[str, Any], modules: Collection[str]) -> bool:
-    prefixes = tuple(prefix.rstrip("/") for prefix in rule.get("scope_prefixes", ()))
-    return not prefixes or "" in prefixes or any(
-        _scope_overlaps_module(prefix, module) for prefix in prefixes for module in modules
-    )
-
-
-def _scope_overlaps_module(prefix: str, module: str) -> bool:
-    if module == prefix or module.startswith(prefix + "/") or prefix.startswith(module + "/"):
-        return True
-    if not any(character in prefix for character in "*?["):
-        return False
-    # A glob can name a descendant of the module or match one of its ancestors.
-    return (
-        fnmatchcase(module, prefix)
-        or any(fnmatchcase(str(parent), prefix) for parent in PurePosixPath(module).parents)
-        or any(fnmatchcase(module, str(parent)) for parent in PurePosixPath(prefix).parents)
-    )
-
-
 def _rule_entries(topology: Mapping[str, Any], key: str) -> Collection[dict[str, Any]]:
     entries = topology.get(key, ())
     return (entries,) if isinstance(entries, dict) else entries
@@ -168,8 +171,14 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def _strip_review_selectors(review: dict[str, Any]) -> None:
+    for key in _REVIEW_SELECTOR_KEYS:
+        review.pop(key, None)
+
+
 def _root_config_projection(config: GuardConfig) -> dict[str, Any]:
     payload = asdict(config)
+    _strip_review_selectors(payload.get("review", {}))
     topology = payload.get("topology", {})
     topology.pop("modules", None)
     topology.update(scoped_topology_rules(topology, ()))
@@ -181,6 +190,9 @@ class BranchConfigDelta:
     root_diff: tuple[str, str] | None
     changed_modules: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]]
     changed_scoped_rules: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
+    changed_review_selectors: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = field(
+        default_factory=dict
+    )
 
 
 def branch_config_delta(
@@ -212,10 +224,37 @@ def branch_config_delta(
         if removed or added:
             changed_scoped_rules[key] = (removed, added)
 
+    changed_review_selectors: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+    for key in sorted(_REVIEW_SELECTOR_KEYS):
+        in_base = key in base_config.review
+        in_head = key in head_config.review
+        if not in_base and not in_head:
+            continue
+        base_val = base_config.review.get(key)
+        head_val = head_config.review.get(key)
+        if (
+            isinstance(base_val, (list, tuple)) and isinstance(head_val, (list, tuple))
+        ) or (
+            key in _EMPTY_DEFAULT_LIST_REVIEW_SELECTORS
+            and (not in_base or isinstance(base_val, (list, tuple)))
+            and (not in_head or isinstance(head_val, (list, tuple)))
+        ):
+            base_counts = Counter(_canonical_json(item) for item in (base_val or ()))
+            head_counts = Counter(_canonical_json(item) for item in (head_val or ()))
+            removed = tuple(sorted((base_counts - head_counts).elements()))
+            added = tuple(sorted((head_counts - base_counts).elements()))
+            if removed or added:
+                changed_review_selectors[key] = (removed, added)
+        elif in_base != in_head or base_val != head_val:
+            removed = (_canonical_json(base_val),) if in_base else ()
+            added = (_canonical_json(head_val),) if in_head else ()
+            changed_review_selectors[key] = (removed, added)
+
     return BranchConfigDelta(
         root_diff=root_diff,
         changed_modules=changed_modules,
         changed_scoped_rules=changed_scoped_rules,
+        changed_review_selectors=changed_review_selectors,
     )
 
 
@@ -388,6 +427,9 @@ def session_config_invalidated(
     prior_delta = branch_config_delta(prior_base_config, prior_config)
     curr_delta = branch_config_delta(curr_base_config, curr_config)
 
+    if prior_delta.changed_review_selectors != curr_delta.changed_review_selectors:
+        return True
+
     for module_path in (
         prior_delta.changed_modules.keys() | curr_delta.changed_modules.keys()
     ) - owned:
@@ -533,10 +575,24 @@ def _scoped_config_payload(
     include_touched_boundary_docs: bool = True,
     include_module_roles: bool = True,
     include_neighbour_roles: bool = True,
+    scope: ReviewScope | None = None,
+    effective_blueprints: Collection[str] = (),
     branch_delta: BranchConfigDelta | None = None,
 ) -> dict[str, Any]:
     """Keep the reviewed module contract while dropping unrelated module declarations."""
     payload = asdict(config)
+    review = payload.setdefault("review", {})
+    _strip_review_selectors(review)
+    if scope is not None:
+        review["effective_reviewable_files"] = sorted(scope.reviewable_files)
+        review["effective_blueprints"] = sorted(effective_blueprints)
+        if branch_delta is not None and branch_delta.changed_review_selectors:
+            review["branch_changed_review"] = {
+                key: {"removed": list(removed), "added": list(added)}
+                for key, (removed, added) in sorted(
+                    branch_delta.changed_review_selectors.items()
+                )
+            }
     topology = payload.get("topology", {})
     modules = topology.pop("modules", [])
     declared_modules = {module["path"]: module for module in modules}
@@ -560,7 +616,9 @@ def _scoped_config_payload(
         projection = {
             "path": module_path,
             "layer": declared.get("layer"),
-            "dependencies": list(declared.get("dependencies", [])),
+            "dependencies": sorted(
+                dep for dep in declared.get("dependencies", ()) if dep in touched
+            ),
             "retired": declared.get("retired", False),
         }
         if include_module_roles and include_neighbour_roles:
@@ -640,6 +698,9 @@ def _scoped_contract_payload(
         except (OSError, RuntimeError, ValueError):
             return documents, asdict(config), touched
         branch_delta = branch_config_delta(base_config, config)
+    effective_blueprints = effective_task_blueprint_paths(
+        repo_root, scope, config, revision=eff_rev
+    )
     return (
         documents,
         _scoped_config_payload(
@@ -648,6 +709,8 @@ def _scoped_contract_payload(
             upstream,
             downstream,
             include_neighbour_roles=False,
+            scope=scope,
+            effective_blueprints=effective_blueprints,
             branch_delta=branch_delta,
         ),
         touched,

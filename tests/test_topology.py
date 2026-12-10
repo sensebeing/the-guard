@@ -1793,3 +1793,97 @@ import '../orca-workspace/index.ts';
                 [],
             )
         self.assertEqual(parse_spy.call_count, 1)
+
+    def test_exclusive_sql_owners_respects_scope_prefixes_and_global_default(self):
+        config = GuardConfig(
+            topology={
+                "exclusive_sql_owners": [
+                    {
+                        "table": "global_ledger",
+                        "owners": ["services/c/owner.py"],
+                    },
+                    {
+                        "table": "empty_scope_ledger",
+                        "owners": ["services/c/owner.py"],
+                        "scope_prefixes": [],
+                    },
+                    {
+                        "table": "c_ledger",
+                        "owners": ["services/c/owner.py"],
+                        "scope_prefixes": ["services/c/"],
+                    },
+                ]
+            }
+        )
+        sql_text = (
+            'q1 = "SELECT * FROM global_ledger"\n'
+            'q2 = "SELECT * FROM empty_scope_ledger"\n'
+            'q3 = "SELECT * FROM c_ledger"\n'
+        )
+        # Owner file is exempt from all three rules.
+        self.assertEqual(
+            check_configured("services/c/owner.py", sql_text, None, None, config),
+            [],
+        )
+        # Non-owner inside services/c/ triggers global, empty-scope, and c_ledger rules.
+        c_findings = check_configured("services/c/other.py", sql_text, None, None, config)
+        self.assertEqual(
+            [(f.line, f.message) for f in c_findings],
+            [
+                (1, "SQL for 'global_ledger' belongs exclusively to ['services/c/owner.py']"),
+                (2, "SQL for 'empty_scope_ledger' belongs exclusively to ['services/c/owner.py']"),
+                (3, "SQL for 'c_ledger' belongs exclusively to ['services/c/owner.py']"),
+            ],
+        )
+        # Non-owner outside services/c/ triggers global and empty-scope rules, but NOT c_ledger.
+        a_findings = check_configured("services/a/main.py", sql_text, None, None, config)
+        self.assertEqual(
+            [(f.line, f.message) for f in a_findings],
+            [
+                (1, "SQL for 'global_ledger' belongs exclusively to ['services/c/owner.py']"),
+                (2, "SQL for 'empty_scope_ledger' belongs exclusively to ['services/c/owner.py']"),
+            ],
+        )
+
+        # Prefix without trailing slash ("services/a") matches sibling module "services/ab/main.py"
+        # identically in both static enforcement and module scope projection; trailing slash does not.
+        no_slash_rule = {
+            "table": "ab_ledger",
+            "owners": ["services/a/owner.py"],
+            "scope_prefixes": ["services/a"],
+        }
+        slash_rule = {
+            "table": "a_only_ledger",
+            "owners": ["services/a/owner.py"],
+            "scope_prefixes": ["services/a/"],
+        }
+        prefix_cfg = GuardConfig(topology={"exclusive_sql_owners": [no_slash_rule, slash_rule]})
+        ab_sql = 'q1 = "SELECT * FROM ab_ledger"\nq2 = "SELECT * FROM a_only_ledger"\n'
+        ab_findings = check_configured("services/ab/main.py", ab_sql, None, None, prefix_cfg)
+        self.assertEqual(
+            [(f.line, f.message) for f in ab_findings],
+            [(1, "SQL for 'ab_ledger' belongs exclusively to ['services/a/owner.py']")],
+        )
+        self.assertTrue(topology_configured.rule_applies_to_modules(no_slash_rule, {"services/ab"}))
+        self.assertFalse(topology_configured.rule_applies_to_modules(slash_rule, {"services/ab"}))
+        self.assertTrue(topology_configured.rule_applies_to_modules({"scope_prefixes": ["*.py"]}, {"services/ab"}))
+
+        # Glob '?' and character-class patterns crossing '/' stay conservatively aligned
+        # between rule_in_scope (file enforcement) and rule_applies_to_modules (module projection).
+        glob_cases = (
+            ("services/a????.py", "services/a", "services/a/foo.py", True),
+            ("services/a????.py", "services/b", "services/b/foo.py", False),
+            ("services/a[/x]foo.py", "services/a", "services/a/foo.py", True),
+            ("services/a[!b]foo.py", "services/a", "services/a/foo.py", True),
+            ("services/a[b-z]foo.py", "services/a", "services/a/foo.py", False),
+            ("services/[ab]/internal/*.py", "services/a", "services/a/internal/x.py", True),
+            ("services/[ab]/internal/*.py", "services/c", "services/c/internal/x.py", False),
+        )
+        for pattern, module, file_path, expected in glob_cases:
+            rule = {"scope_prefixes": [pattern]}
+            with self.subTest(pattern=pattern, module=module):
+                self.assertEqual(topology_configured.rule_in_scope(file_path, rule), expected)
+                self.assertEqual(
+                    topology_configured.rule_applies_to_modules(rule, {module}),
+                    expected,
+                )
