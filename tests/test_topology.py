@@ -1844,3 +1844,26 @@ import '../orca-workspace/index.ts';
                 (2, "SQL for 'empty_scope_ledger' belongs exclusively to ['services/c/owner.py']"),
             ],
         )
+
+        # Prefix without trailing slash ("services/a") matches sibling module "services/ab/main.py"
+        # identically in both static enforcement and module scope projection; trailing slash does not.
+        no_slash_rule = {
+            "table": "ab_ledger",
+            "owners": ["services/a/owner.py"],
+            "scope_prefixes": ["services/a"],
+        }
+        slash_rule = {
+            "table": "a_only_ledger",
+            "owners": ["services/a/owner.py"],
+            "scope_prefixes": ["services/a/"],
+        }
+        prefix_cfg = GuardConfig(topology={"exclusive_sql_owners": [no_slash_rule, slash_rule]})
+        ab_sql = 'q1 = "SELECT * FROM ab_ledger"\nq2 = "SELECT * FROM a_only_ledger"\n'
+        ab_findings = check_configured("services/ab/main.py", ab_sql, None, None, prefix_cfg)
+        self.assertEqual(
+            [(f.line, f.message) for f in ab_findings],
+            [(1, "SQL for 'ab_ledger' belongs exclusively to ['services/a/owner.py']")],
+        )
+        self.assertTrue(topology_configured.rule_applies_to_modules(no_slash_rule, {"services/ab"}))
+        self.assertFalse(topology_configured.rule_applies_to_modules(slash_rule, {"services/ab"}))
+        self.assertTrue(topology_configured.rule_applies_to_modules({"scope_prefixes": ["*.py"]}, {"services/ab"}))

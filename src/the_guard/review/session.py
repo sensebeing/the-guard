@@ -30,6 +30,7 @@ from ..git_helpers import (
     resolve_revision_symlinks,
 )
 from ..policy import Policy, Rule
+from ..topology.configured import rule_applies_to_modules
 from .contract import (
     PROMPT_SKILL_PATH_MARKERS,
     REVIEW_CONTRACT_VERSION,
@@ -150,26 +151,6 @@ def _snapshot_document_bodies(
         if body is not None:
             documents[path] = body
     return documents
-
-
-def rule_applies_to_modules(rule: Mapping[str, Any], modules: Collection[str]) -> bool:
-    prefixes = tuple(prefix.rstrip("/") for prefix in rule.get("scope_prefixes", ()))
-    return not prefixes or "" in prefixes or any(
-        _scope_overlaps_module(prefix, module) for prefix in prefixes for module in modules
-    )
-
-
-def _scope_overlaps_module(prefix: str, module: str) -> bool:
-    if module == prefix or module.startswith(prefix + "/") or prefix.startswith(module + "/"):
-        return True
-    if not any(character in prefix for character in "*?["):
-        return False
-    # A glob can name a descendant of the module or match one of its ancestors.
-    return (
-        fnmatchcase(module, prefix)
-        or any(fnmatchcase(str(parent), prefix) for parent in PurePosixPath(module).parents)
-        or any(fnmatchcase(module, str(parent)) for parent in PurePosixPath(prefix).parents)
-    )
 
 
 def _rule_entries(topology: Mapping[str, Any], key: str) -> Collection[dict[str, Any]]:

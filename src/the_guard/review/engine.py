@@ -19,6 +19,7 @@ from ..policy import Policy, load_policy
 from .contract import ReviewOutput, ReviewScope, validate_review_output
 from .documents import (
     effective_task_blueprint_paths,
+    merge_task_blueprint_anchors,
     resolve_scope_modules,
     resolved_document_paths,
 )
@@ -166,10 +167,19 @@ def _session_contract_changed(
     prior_changed = set(prior_scope.changed_files)
     if (set(scope.reviewable_files) - set(prior_scope.reviewable_files)) & prior_changed:
         return True
+    pinned_anchors = merge_task_blueprint_anchors(
+        prior_session.task_blueprint_anchors, scope.task_blueprint_anchors
+    )
     try:
-        curr_blueprints = set(effective_task_blueprint_paths(repo_root, scope, config))
+        curr_blueprints = set(
+            effective_task_blueprint_paths(
+                repo_root, scope, config, retained_anchors=pinned_anchors
+            )
+        )
         curr_under_prior_config = set(
-            effective_task_blueprint_paths(repo_root, scope, prior_config)
+            effective_task_blueprint_paths(
+                repo_root, scope, prior_config, retained_anchors=pinned_anchors
+            )
         )
     except (OSError, RuntimeError, ValueError, CalledProcessError):
         return True

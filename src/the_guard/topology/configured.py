@@ -5,8 +5,9 @@ from __future__ import annotations
 import ast
 import fnmatch
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from functools import lru_cache
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from ..config import GuardConfig
@@ -37,6 +38,44 @@ def in_scope(path: str, prefixes: Sequence[str]) -> bool:
     return any(
         path.startswith(prefix) or fnmatch.fnmatchcase(path, prefix)
         for prefix in prefixes
+    )
+
+
+def rule_in_scope(path: str, rule: Mapping[str, Any]) -> bool:
+    """Return whether a configured topology rule's ``scope_prefixes`` match ``path``."""
+    return in_scope(path, rule.get("scope_prefixes") or [""])
+
+
+def rule_applies_to_modules(rule: Mapping[str, Any], modules: Collection[str]) -> bool:
+    """Conservatively project ``rule_in_scope`` applicability onto declared module roots."""
+    prefixes = tuple(rule.get("scope_prefixes", ()))
+    return not prefixes or "" in prefixes or any(
+        _scope_overlaps_module(prefix, module) for prefix in prefixes for module in modules
+    )
+
+
+def _scope_overlaps_module(prefix: str, module: str) -> bool:
+    if module.startswith(prefix) or prefix.startswith(module + "/"):
+        return True
+    if not any(character in prefix for character in "*?["):
+        return False
+    norm_prefix = prefix.rstrip("/")
+    return (
+        fnmatch.fnmatchcase(module, prefix)
+        or fnmatch.fnmatchcase(module, norm_prefix)
+        or fnmatch.fnmatchcase(module + "/", prefix)
+        or any(
+            fnmatch.fnmatchcase(str(parent), norm_prefix)
+            for parent in PurePosixPath(module).parents
+        )
+        or any(
+            fnmatch.fnmatchcase(module, str(parent))
+            for parent in PurePosixPath(norm_prefix).parents
+        )
+        or (
+            "*" in prefix
+            and fnmatch.fnmatchcase(module + "/", prefix[: prefix.index("*") + 1])
+        )
     )
 
 
@@ -124,8 +163,7 @@ def check_configured(
     exclusive_rules = [
         rule
         for rule in topology.get("exclusive_sql_owners", [])
-        if path not in rule["owners"]
-        and in_scope(path, rule.get("scope_prefixes") or [""])
+        if path not in rule["owners"] and rule_in_scope(path, rule)
     ]
     if exclusive_rules:
         text_lower = _normalize_sql_search_text(text)
@@ -158,7 +196,7 @@ def check_configured(
     if isinstance(retired, dict):
         retired = [retired]
     for rule in retired:
-        if not in_scope(path, rule.get("scope_prefixes", [""])):
+        if not rule_in_scope(path, rule):
             continue
         rule_id = rule.get("rule_id", prefix + "data-modeling")
         touched_lines = [
@@ -201,7 +239,7 @@ def check_configured(
     forbidden_rules = [
         rule
         for rule in topology.get("forbidden_patterns", [])
-        if in_scope(path, rule.get("scope_prefixes", [""]))
+        if rule_in_scope(path, rule)
     ]
     if forbidden_rules:
         if changed_lines is None:
@@ -255,7 +293,7 @@ def check_configured(
         )
     )
     for rule in topology.get("forbidden_imports", []):
-        if not in_scope(path, rule.get("scope_prefixes", [""])):
+        if not rule_in_scope(path, rule):
             continue
         forbidden = rule["imports"]
         rule_id = rule.get("rule_id", prefix + "service-boundaries")

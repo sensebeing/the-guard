@@ -438,6 +438,7 @@ class TaskBlueprintSelection:
 
     previews: list[TaskBlueprintSnapshot] = field(default_factory=list)
     anchor_snapshots: list[TaskBlueprintSnapshot] = field(default_factory=list)
+    discovered_paths: tuple[str, ...] = ()
 
 
 def normalize_task_blueprint_anchors(value: object) -> dict[str, tuple[str, ...]]:
@@ -563,7 +564,8 @@ def resolve_task_design_blueprints(
         path for path in (*head_changes, *historical_changes)
         if blueprint_globs and path.endswith(".md") and path not in excluded
     )
-    changed_candidates = dict.fromkeys(path for path in markdown_changes if matches_blueprint(path))
+    discovered_changed = dict.fromkeys(path for path in markdown_changes if matches_blueprint(path))
+    changed_candidates = dict(discovered_changed)
     changed_candidates.update(dict.fromkeys(anchors))
 
     def inventory(paths: Collection[str]) -> None:
@@ -692,6 +694,15 @@ def resolve_task_design_blueprints(
             snapshot for snapshot in ordered
             if snapshot.path in changed_paths or snapshot.in_merge_base or snapshot.path in preview_paths
         ],
+        tuple(
+            sorted(
+                {
+                    snapshot.path
+                    for snapshot in ordered
+                    if snapshot.path in discovered_changed or snapshot.path in references
+                }
+            )
+        ),
     )
 
 
@@ -701,14 +712,14 @@ def effective_task_blueprint_paths(
     config: GuardConfig,
     *,
     revision: str | None = None,
+    retained_anchors: Mapping[str, str | tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
-    """Return sorted effective task blueprint paths for a review scope.
+    """Return sorted effective task blueprint paths discovered for a review scope.
 
-    Delegates directly to ``resolve_task_design_blueprints`` without persisted
-    ``retained_anchors`` (verified separately on receipts) so contract hashing
-    and warm-session continuation share exact blueprint discovery semantics
-    (changed blueprints, symlink targets, and unchanged referenced evidence)
-    with prompt construction.
+    Delegates directly to ``resolve_task_design_blueprints`` with applicable
+    ``retained_anchors`` so historical reviewed bodies are scanned for newly
+    matching references while excluding standalone ``--note`` anchors (verified
+    separately on receipts via ``task_blueprint_anchors``).
     """
     selection = resolve_task_design_blueprints(
         repo_root,
@@ -716,8 +727,13 @@ def effective_task_blueprint_paths(
         base_sha=scope.merge_base,
         head_sha=revision or scope.head_sha,
         config=config,
+        retained_anchors=(
+            scope.task_blueprint_anchors
+            if retained_anchors is None
+            else retained_anchors
+        ),
     )
-    return tuple(sorted({snapshot.path for snapshot in selection.anchor_snapshots}))
+    return selection.discovered_paths
 
 
 class _SnapshotDocuments:
