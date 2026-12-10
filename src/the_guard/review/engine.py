@@ -17,7 +17,11 @@ from ..config import GuardConfig, load_config
 from ..git_helpers import clean_git_env
 from ..policy import Policy, load_policy
 from .contract import ReviewOutput, ReviewScope, validate_review_output
-from .documents import resolve_scope_modules, resolved_document_paths
+from .documents import (
+    is_configured_blueprint_path,
+    resolve_scope_modules,
+    resolved_document_paths,
+)
 from .prompt import (
     _PriorModuleContextUnavailable,
     _sanitize_reviewer_note,
@@ -157,6 +161,20 @@ def _session_contract_changed(
         )
     except (OSError, RuntimeError, ValueError, CalledProcessError):
         # An unavailable historical contract cannot establish safe continuation.
+        return True
+
+    prior_changed = set(prior_scope.changed_files)
+    if (set(scope.reviewable_files) - set(prior_scope.reviewable_files)) & prior_changed:
+        return True
+    curr_blueprints = {
+        path for path in scope.changed_files if is_configured_blueprint_path(path, config)
+    }
+    prior_blueprints = {
+        path
+        for path in prior_scope.changed_files
+        if is_configured_blueprint_path(path, prior_config)
+    }
+    if (curr_blueprints - prior_blueprints) & prior_changed:
         return True
 
     same_merge_base = prior_merge_base == scope.merge_base
