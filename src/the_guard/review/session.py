@@ -41,8 +41,8 @@ from .documents import (
     architecture_blueprint_paths,
     boundary_document_paths,
     contract_document_paths,
+    effective_task_blueprint_paths,
     existing_document_paths,
-    is_configured_blueprint_path,
     normalize_task_blueprint_anchors,
     read_document,
     resolve_scope_modules,
@@ -595,6 +595,7 @@ def _scoped_config_payload(
     include_module_roles: bool = True,
     include_neighbour_roles: bool = True,
     scope: ReviewScope | None = None,
+    effective_blueprints: Collection[str] = (),
     branch_delta: BranchConfigDelta | None = None,
 ) -> dict[str, Any]:
     """Keep the reviewed module contract while dropping unrelated module declarations."""
@@ -603,11 +604,7 @@ def _scoped_config_payload(
     _strip_review_selectors(review)
     if scope is not None:
         review["effective_reviewable_files"] = sorted(scope.reviewable_files)
-        review["effective_blueprints"] = sorted(
-            path
-            for path in scope.changed_files
-            if is_configured_blueprint_path(path, config)
-        )
+        review["effective_blueprints"] = sorted(effective_blueprints)
         if branch_delta is not None and branch_delta.changed_review_selectors:
             review["branch_changed_review"] = {
                 key: {"removed": list(removed), "added": list(added)}
@@ -720,6 +717,9 @@ def _scoped_contract_payload(
         except (OSError, RuntimeError, ValueError):
             return documents, asdict(config), touched
         branch_delta = branch_config_delta(base_config, config)
+    effective_blueprints = effective_task_blueprint_paths(
+        repo_root, scope, config, revision=eff_rev
+    )
     return (
         documents,
         _scoped_config_payload(
@@ -729,6 +729,7 @@ def _scoped_contract_payload(
             downstream,
             include_neighbour_roles=False,
             scope=scope,
+            effective_blueprints=effective_blueprints,
             branch_delta=branch_delta,
         ),
         touched,

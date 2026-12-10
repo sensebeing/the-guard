@@ -125,6 +125,7 @@ def check_configured(
         rule
         for rule in topology.get("exclusive_sql_owners", [])
         if path not in rule["owners"]
+        and in_scope(path, rule.get("scope_prefixes") or [""])
     ]
     if exclusive_rules:
         text_lower = _normalize_sql_search_text(text)

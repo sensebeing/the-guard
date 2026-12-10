@@ -695,6 +695,31 @@ def resolve_task_design_blueprints(
     )
 
 
+def effective_task_blueprint_paths(
+    repo_root: Path,
+    scope: ReviewScope,
+    config: GuardConfig,
+    *,
+    revision: str | None = None,
+) -> tuple[str, ...]:
+    """Return sorted effective task blueprint paths for a review scope.
+
+    Delegates directly to ``resolve_task_design_blueprints`` without persisted
+    ``retained_anchors`` (verified separately on receipts) so contract hashing
+    and warm-session continuation share exact blueprint discovery semantics
+    (changed blueprints, symlink targets, and unchanged referenced evidence)
+    with prompt construction.
+    """
+    selection = resolve_task_design_blueprints(
+        repo_root,
+        scope.changed_files,
+        base_sha=scope.merge_base,
+        head_sha=revision or scope.head_sha,
+        config=config,
+    )
+    return tuple(sorted({snapshot.path for snapshot in selection.anchor_snapshots}))
+
+
 class _SnapshotDocuments:
     """Batch regular file bodies while retaining safe symlink resolution."""
 

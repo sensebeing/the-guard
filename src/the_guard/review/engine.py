@@ -18,7 +18,7 @@ from ..git_helpers import clean_git_env
 from ..policy import Policy, load_policy
 from .contract import ReviewOutput, ReviewScope, validate_review_output
 from .documents import (
-    is_configured_blueprint_path,
+    effective_task_blueprint_paths,
     resolve_scope_modules,
     resolved_document_paths,
 )
@@ -166,15 +166,14 @@ def _session_contract_changed(
     prior_changed = set(prior_scope.changed_files)
     if (set(scope.reviewable_files) - set(prior_scope.reviewable_files)) & prior_changed:
         return True
-    curr_blueprints = {
-        path for path in scope.changed_files if is_configured_blueprint_path(path, config)
-    }
-    prior_blueprints = {
-        path
-        for path in prior_scope.changed_files
-        if is_configured_blueprint_path(path, prior_config)
-    }
-    if (curr_blueprints - prior_blueprints) & prior_changed:
+    try:
+        curr_blueprints = set(effective_task_blueprint_paths(repo_root, scope, config))
+        curr_under_prior_config = set(
+            effective_task_blueprint_paths(repo_root, scope, prior_config)
+        )
+    except (OSError, RuntimeError, ValueError, CalledProcessError):
+        return True
+    if curr_blueprints - curr_under_prior_config:
         return True
 
     same_merge_base = prior_merge_base == scope.merge_base

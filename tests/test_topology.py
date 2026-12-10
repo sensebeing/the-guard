@@ -1793,3 +1793,54 @@ import '../orca-workspace/index.ts';
                 [],
             )
         self.assertEqual(parse_spy.call_count, 1)
+
+    def test_exclusive_sql_owners_respects_scope_prefixes_and_global_default(self):
+        config = GuardConfig(
+            topology={
+                "exclusive_sql_owners": [
+                    {
+                        "table": "global_ledger",
+                        "owners": ["services/c/owner.py"],
+                    },
+                    {
+                        "table": "empty_scope_ledger",
+                        "owners": ["services/c/owner.py"],
+                        "scope_prefixes": [],
+                    },
+                    {
+                        "table": "c_ledger",
+                        "owners": ["services/c/owner.py"],
+                        "scope_prefixes": ["services/c/"],
+                    },
+                ]
+            }
+        )
+        sql_text = (
+            'q1 = "SELECT * FROM global_ledger"\n'
+            'q2 = "SELECT * FROM empty_scope_ledger"\n'
+            'q3 = "SELECT * FROM c_ledger"\n'
+        )
+        # Owner file is exempt from all three rules.
+        self.assertEqual(
+            check_configured("services/c/owner.py", sql_text, None, None, config),
+            [],
+        )
+        # Non-owner inside services/c/ triggers global, empty-scope, and c_ledger rules.
+        c_findings = check_configured("services/c/other.py", sql_text, None, None, config)
+        self.assertEqual(
+            [(f.line, f.message) for f in c_findings],
+            [
+                (1, "SQL for 'global_ledger' belongs exclusively to ['services/c/owner.py']"),
+                (2, "SQL for 'empty_scope_ledger' belongs exclusively to ['services/c/owner.py']"),
+                (3, "SQL for 'c_ledger' belongs exclusively to ['services/c/owner.py']"),
+            ],
+        )
+        # Non-owner outside services/c/ triggers global and empty-scope rules, but NOT c_ledger.
+        a_findings = check_configured("services/a/main.py", sql_text, None, None, config)
+        self.assertEqual(
+            [(f.line, f.message) for f in a_findings],
+            [
+                (1, "SQL for 'global_ledger' belongs exclusively to ['services/c/owner.py']"),
+                (2, "SQL for 'empty_scope_ledger' belongs exclusively to ['services/c/owner.py']"),
+            ],
+        )
