@@ -7,7 +7,6 @@ import fnmatch
 import re
 from collections.abc import Collection, Mapping, Sequence
 from functools import lru_cache
-from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from ..config import GuardConfig
@@ -54,28 +53,68 @@ def rule_applies_to_modules(rule: Mapping[str, Any], modules: Collection[str]) -
     )
 
 
+@lru_cache(maxsize=256)
+def _fnmatch_tokens(pattern: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if not tokens or tokens[-1] != "*":
+                tokens.append("*")
+            i += 1
+            continue
+        if ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "!":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j < n:
+                tokens.append(pattern[i : j + 1])
+                i = j + 1
+                continue
+        tokens.append(ch)
+        i += 1
+    return tuple(tokens)
+
+
+def _fnmatch_matches_prefix(target: str, pattern: str) -> bool:
+    """Return whether any path starting with ``target`` can match ``pattern``."""
+    tokens = _fnmatch_tokens(pattern)
+    states: set[int] = {0}
+    for ch in target:
+        next_states: set[int] = set()
+        pending = list(states)
+        while pending:
+            idx = pending.pop()
+            if idx >= len(tokens):
+                continue
+            tok = tokens[idx]
+            if tok == "*":
+                next_states.add(idx)
+                if idx + 1 not in states:
+                    states.add(idx + 1)
+                    pending.append(idx + 1)
+            elif tok == "?" or (len(tok) == 1 and tok == ch) or (
+                len(tok) > 1 and fnmatch.fnmatchcase(ch, tok)
+            ):
+                next_states.add(idx + 1)
+        if not next_states:
+            return False
+        states = next_states
+    return True
+
+
 def _scope_overlaps_module(prefix: str, module: str) -> bool:
     if module.startswith(prefix) or prefix.startswith(module + "/"):
         return True
     if not any(character in prefix for character in "*?["):
         return False
-    norm_prefix = prefix.rstrip("/")
-    return (
-        fnmatch.fnmatchcase(module, prefix)
-        or fnmatch.fnmatchcase(module, norm_prefix)
-        or fnmatch.fnmatchcase(module + "/", prefix)
-        or any(
-            fnmatch.fnmatchcase(str(parent), norm_prefix)
-            for parent in PurePosixPath(module).parents
-        )
-        or any(
-            fnmatch.fnmatchcase(module, str(parent))
-            for parent in PurePosixPath(norm_prefix).parents
-        )
-        or (
-            "*" in prefix
-            and fnmatch.fnmatchcase(module + "/", prefix[: prefix.index("*") + 1])
-        )
+    return fnmatch.fnmatchcase(module, prefix) or _fnmatch_matches_prefix(
+        module + "/", prefix
     )
 
 

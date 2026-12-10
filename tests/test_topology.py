@@ -1867,3 +1867,23 @@ import '../orca-workspace/index.ts';
         self.assertTrue(topology_configured.rule_applies_to_modules(no_slash_rule, {"services/ab"}))
         self.assertFalse(topology_configured.rule_applies_to_modules(slash_rule, {"services/ab"}))
         self.assertTrue(topology_configured.rule_applies_to_modules({"scope_prefixes": ["*.py"]}, {"services/ab"}))
+
+        # Glob '?' and character-class patterns crossing '/' stay conservatively aligned
+        # between rule_in_scope (file enforcement) and rule_applies_to_modules (module projection).
+        glob_cases = (
+            ("services/a????.py", "services/a", "services/a/foo.py", True),
+            ("services/a????.py", "services/b", "services/b/foo.py", False),
+            ("services/a[/x]foo.py", "services/a", "services/a/foo.py", True),
+            ("services/a[!b]foo.py", "services/a", "services/a/foo.py", True),
+            ("services/a[b-z]foo.py", "services/a", "services/a/foo.py", False),
+            ("services/[ab]/internal/*.py", "services/a", "services/a/internal/x.py", True),
+            ("services/[ab]/internal/*.py", "services/c", "services/c/internal/x.py", False),
+        )
+        for pattern, module, file_path, expected in glob_cases:
+            rule = {"scope_prefixes": [pattern]}
+            with self.subTest(pattern=pattern, module=module):
+                self.assertEqual(topology_configured.rule_in_scope(file_path, rule), expected)
+                self.assertEqual(
+                    topology_configured.rule_applies_to_modules(rule, {module}),
+                    expected,
+                )

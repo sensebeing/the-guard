@@ -63,6 +63,10 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
         self.assertTrue(applies({"scope_prefixes": ["services/a"]}, {"services/ab"}))
         self.assertFalse(applies({"scope_prefixes": ["services/a/"]}, {"services/ab"}))
         self.assertTrue(applies({"scope_prefixes": ["*.py"]}, {"services/a"}))
+        self.assertTrue(applies({"scope_prefixes": ["services/a????.py"]}, {"services/a"}))
+        self.assertFalse(applies({"scope_prefixes": ["services/a????.py"]}, {"services/b"}))
+        self.assertTrue(applies({"scope_prefixes": ["services/a[!b]foo.py"]}, {"services/a"}))
+        self.assertFalse(applies({"scope_prefixes": ["services/a[b-z]foo.py"]}, {"services/a"}))
         self.assertTrue(applies({"scope_prefixes": ["services/[ab]/internal/*.py"]}, {"services/a"}))
         self.assertFalse(applies({"scope_prefixes": ["services/[ab]/internal/*.py"]}, {"services/c"}))
 
@@ -3929,31 +3933,37 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     self.assertIn(table, Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text())
 
     def test_exclusive_sql_owners_no_trailing_slash_prefix_matches_sibling_module_everywhere(self) -> None:
-        for prefix, should_invalidate in (("services/a", True), ("services/a/", False)):
-            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as td:
+        for prefix, target_mod, target_file, should_invalidate in (
+            ("services/a", "services/ab", "services/ab/main.py", True),
+            ("services/a/", "services/ab", "services/ab/main.py", False),
+            ("services/a????.py", "services/a", "services/a/foo.py", True),
+            ("services/a[b-z]???.py", "services/a", "services/a/foo.py", False),
+        ):
+            with self.subTest(prefix=prefix, target_file=target_file), tempfile.TemporaryDirectory() as td:
                 repo, env, _ = self._start_module_review(Path(td), with_downstream=False)
                 _git(repo, "switch", "main")
                 cfg_path = repo / ".guard/config.json"
                 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                cfg["topology"]["modules"].append({"path": "services/ab", "role": "sibling ab owner"})
-                cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-                (repo / "services/ab").mkdir(parents=True)
-                (repo / "services/ab/main.py").write_text(
+                if target_mod == "services/ab":
+                    cfg["topology"]["modules"].append({"path": "services/ab", "role": "sibling ab owner"})
+                    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                    (repo / "services/ab").mkdir(parents=True)
+                    (repo / "services/ab/CLAUDE.md").write_text("ab owner\n", encoding="utf-8")
+                (repo / target_file).write_text(
                     'EXISTING_SQL = "SELECT * FROM ab_ledger"\nvalue = 1\n',
                     encoding="utf-8",
                 )
-                (repo / "services/ab/CLAUDE.md").write_text("ab owner\n", encoding="utf-8")
                 _git(repo, "add", ".")
-                _git(repo, "commit", "-m", "add services/ab with unchanged sql on line 1")
+                _git(repo, "commit", "-m", f"add {target_file} with unchanged sql on line 1")
                 _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
 
                 _git(repo, "switch", "topic")
                 _git(repo, "reset", "--hard", "main")
-                (repo / "services/ab/main.py").write_text(
+                (repo / target_file).write_text(
                     'EXISTING_SQL = "SELECT * FROM ab_ledger"\nvalue = 2\n',
                     encoding="utf-8",
                 )
-                _git(repo, "commit", "-am", "touch only line 2 in services/ab")
+                _git(repo, "commit", "-am", f"touch only line 2 in {target_file}")
                 first = run_architecture_review(repo, env=env, force=True)
                 self.assertEqual((first.verdict, first.mode), ("GO", "full"))
                 prior = load_review_session(repo)
@@ -3976,16 +3986,16 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 rebased = collect_review_scope(repo)
                 rebased_cfg = load_config(repo, revision=rebased.head_sha)
                 rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
-                ab_text = (repo / "services/ab/main.py").read_text(encoding="utf-8")
+                file_text = (repo / target_file).read_text(encoding="utf-8")
                 self.assertEqual(
-                    bool(check_configured("services/ab/main.py", ab_text, None, None, rebased_cfg)),
+                    bool(check_configured(target_file, file_text, None, None, rebased_cfg)),
                     should_invalidate,
                 )
                 self.assertEqual(
-                    check_configured("services/ab/main.py", ab_text, ab_text, {2}, rebased_cfg),
+                    check_configured(target_file, file_text, file_text, {2}, rebased_cfg),
                     [],
                 )
-                self.assertEqual(session.rule_applies_to_modules(rule, {"services/ab"}), should_invalidate)
+                self.assertEqual(session.rule_applies_to_modules(rule, {target_mod}), should_invalidate)
 
                 curr_contract = compute_review_contract_digest(
                     rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
