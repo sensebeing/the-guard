@@ -270,7 +270,7 @@ another linked worktree when its contract digest and applicable merge-base and p
 Audit reports all missing module paths. Drift blocks modules deleted since the baseline or newly
 registered at nonexistent paths, while grandfathering baseline debt. Newly registered modules
 require roles once layer/dependency governance is established; sync prunes deleted owners and
-incoming dependency edges. Edit guard ignores external paths and validates edited policy/configuration. Contract classification includes implicit module README
+incoming dependency edges. Edit guard accepts single-path (`file_path` / `path`) and Codex `apply_patch` multi-file payloads (`Add File`, `Update File`, `Delete File`, `Move to`), ignores external paths, validates edited policy/configuration, and batches topology checks across all in-repo paths. Contract classification includes implicit module README
 files and safe symlink targets; changing those documents selects their declaring modules for
 review context. Dependency drift retains baseline language coverage when the final source file
 is deleted, without treating unsupported-language modules as fully observable.

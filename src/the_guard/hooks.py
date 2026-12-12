@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from .config import load_config
 from .git_helpers import GIT_REPO_ENV_VARS, changed_files, clean_git_env, git_ok, resolve_changed_file
@@ -163,28 +164,84 @@ def main_push_gate(root: Path | str, input_text: str) -> int:
     return 0
 
 
+_APPLY_PATCH_HEADERS = (
+    "*** Add File: ",
+    "*** Update File: ",
+    "*** Delete File: ",
+    "*** Move to: ",
+)
+
+
+def _extract_edit_paths(payload: dict[str, Any]) -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    tool_input = payload.get("tool_input", payload)
+    if isinstance(tool_input, dict):
+        path = tool_input.get("file_path") or tool_input.get("path")
+        if isinstance(path, str) and path.strip():
+            return [path]
+        patch_text = next(
+            (
+                value
+                for key in ("patch", "input", "command")
+                if isinstance(value := tool_input.get(key), str) and value
+            ),
+            None,
+        )
+    elif isinstance(tool_input, str):
+        patch_text = tool_input
+    else:
+        return []
+    if not patch_text:
+        return []
+    is_apply_patch = payload.get("tool_name") == "apply_patch"
+    if (
+        not is_apply_patch
+        and "*** Begin Patch" not in patch_text
+        and not any(header in patch_text for header in _APPLY_PATCH_HEADERS)
+    ):
+        return []
+    paths: list[str] = []
+    for line in patch_text.splitlines():
+        for header in _APPLY_PATCH_HEADERS:
+            if line.startswith(header):
+                candidate = line.removeprefix(header).strip()
+                if candidate and candidate not in paths:
+                    paths.append(candidate)
+                break
+    return paths
+
+
 def edit_guard(root: Path | str, input_text: str) -> int:
     root = Path(root).resolve()
     payload = json.loads(input_text or "{}")
-    tool_input = payload.get("tool_input", payload)
-    path = tool_input.get("file_path") or tool_input.get("path")
-    if not path:
+    raw_paths = _extract_edit_paths(payload)
+    if not raw_paths:
         return 0
-    resolved = resolve_changed_file(root, path)
-    if resolved is None:
+    rel_paths: list[str] = []
+    for raw_path in raw_paths:
+        resolved = resolve_changed_file(root, raw_path)
+        if resolved is None:
+            continue
+        rel_path, _ = resolved
+        if rel_path not in rel_paths:
+            rel_paths.append(rel_path)
+    if not rel_paths:
         return 0
-    rel_path, _ = resolved
     try:
         cfg = load_config(root)
-        if (
+        if any(
             rel_path == ".guard/config.json"
             or rel_path in {"AGENTS.md", "CLAUDE.md"}
             or rel_path.endswith(".md")
+            for rel_path in rel_paths
         ):
             load_policy(root, config=cfg)
-        findings = run_topology_guard(root, [rel_path], config=cfg)
-        if rel_path == ".guard/config.json":
-            findings.extend(check_contract_drift(root, [rel_path], config=cfg))
+        findings = run_topology_guard(root, rel_paths, config=cfg)
+        if ".guard/config.json" in rel_paths:
+            findings.extend(
+                check_contract_drift(root, [".guard/config.json"], config=cfg)
+            )
     except (PolicyError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
