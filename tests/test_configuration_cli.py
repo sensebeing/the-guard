@@ -199,6 +199,170 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(main(["check", "--repo-root", str(self.root), "--base", "HEAD"]), 2)
             self.assertEqual(edit_guard(self.root, json.dumps({"path": "packages/new/main.py"})), 2)
 
+    def test_edit_guard_codex_apply_patch_payloads(self):
+        config = {
+            "topology": {
+                "enforce_module_dependencies": True,
+                "modules": [
+                    {"path": "packages/a", "dependencies": []},
+                    {"path": "packages/b", "dependencies": []},
+                ],
+                "forbidden_imports": [
+                    {"scope_prefixes": ["packages/a/"], "imports": ["internal.secret"]}
+                ],
+            }
+        }
+        self.write(".guard/config.json", json.dumps(config))
+        self.write("packages/a/clean.py", "value = 1\n")
+        self.write("packages/a/deleted.py", "old = 1\n")
+        self.write("packages/b/ok.py", "ok = 1\n")
+        self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+        # Non-patch string tool_input returns 0 without crashing.
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(
+                edit_guard(self.root, json.dumps({"tool_name": "Read", "tool_input": "plain text"})),
+                0,
+            )
+        self.assertEqual(errors.getvalue(), "")
+
+        # Raw string tool_input: Add File hitting unregistered module -> returns 2.
+        self.write("packages/unregistered/main.py", "x = 1\n")
+        add_patch = (
+            "*** Begin Patch\n"
+            "*** Add File: packages/unregistered/main.py\n"
+            "+x = 1\n"
+            "*** End Patch\n"
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(
+                edit_guard(
+                    self.root,
+                    json.dumps({"tool_name": "apply_patch", "tool_input": add_patch}),
+                ),
+                2,
+            )
+        self.assertIn("unregistered module", errors.getvalue())
+        (self.root / "packages/unregistered/main.py").unlink()
+
+        # Raw string tool_input: Update File hitting forbidden import -> returns 2.
+        self.write("packages/a/clean.py", "import internal.secret\n")
+        update_patch = (
+            "*** Begin Patch\n"
+            "*** Update File: packages/a/clean.py\n"
+            "@@\n"
+            "-value = 1\n"
+            "+import internal.secret\n"
+            "*** End Patch\n"
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(
+                edit_guard(
+                    self.root,
+                    json.dumps({"tool_name": "apply_patch", "tool_input": update_patch}),
+                ),
+                2,
+            )
+        self.assertIn("internal.secret", errors.getvalue())
+
+        # Multi-file dict tool_input via patch/input/command:
+        # includes external path (skipped), Delete File (missing on disk), and Move to (forbidden import).
+        (self.root / "packages/a/deleted.py").unlink()
+        self.write("packages/a/clean.py", "value = 2\n")
+        self.write("packages/a/moved.py", "import internal.secret\n")
+        multi_patch = (
+            "*** Begin Patch\n"
+            "*** Update File: /tmp/outside-guard-file.py\n"
+            "@@\n"
+            "+ignored\n"
+            "*** Delete File: packages/a/deleted.py\n"
+            "*** Update File: packages/b/removed_before_move.py\n"
+            "*** Move to: packages/a/moved.py\n"
+            "@@\n"
+            " *** Add File: packages/unregistered/hunk_context_ignored.py\n"
+            "+import internal.secret\n"
+            "*** Update File: ./packages/a/clean.py\n"
+            "*** Update File: packages/a/clean.py\n"
+            "*** End Patch\n"
+        )
+        for key in ("patch", "input", "command"):
+            payload = (
+                {"tool_name": "apply_patch", "tool_input": {key: multi_patch}}
+                if key != "command"
+                else {"tool_input": {key: f"apply_patch <<'EOF'\n{multi_patch}EOF\n"}}
+            )
+            with (
+                self.subTest(key=key),
+                patch("the_guard.hooks.run_topology_guard", wraps=run_topology_guard) as guard_spy,
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.assertEqual(edit_guard(self.root, json.dumps(payload)), 2)
+            self.assertEqual(guard_spy.call_count, 1)
+            self.assertEqual(
+                guard_spy.call_args.args[1],
+                [
+                    "packages/a/deleted.py",
+                    "packages/b/removed_before_move.py",
+                    "packages/a/moved.py",
+                    "packages/a/clean.py",
+                ],
+            )
+            self.assertIn("packages/a/moved.py", errors.getvalue())
+
+        # Clean apply_patch (including deleted file and external path) returns 0.
+        self.write("packages/a/moved.py", "value = 3\n")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(
+                edit_guard(
+                    self.root,
+                    json.dumps({"tool_name": "apply_patch", "tool_input": {"patch": multi_patch}}),
+                ),
+                0,
+            )
+        self.assertEqual(errors.getvalue(), "")
+
+        # apply_patch modifying AGENTS.md triggers policy validation.
+        self.write("AGENTS.md", "broken policy manifest\n")
+        agents_patch = (
+            "*** Begin Patch\n"
+            "*** Update File: AGENTS.md\n"
+            "@@\n"
+            "+broken policy manifest\n"
+            "*** End Patch\n"
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(
+                edit_guard(
+                    self.root,
+                    json.dumps({"tool_name": "apply_patch", "tool_input": agents_patch}),
+                ),
+                2,
+            )
+        self.assertNotEqual(errors.getvalue(), "")
+        self.git("restore", "AGENTS.md")
+
+        # apply_patch modifying .guard/config.json triggers contract drift validation.
+        bad_config = json.loads((self.root / ".guard/config.json").read_text())
+        bad_config["topology"]["architecture_docs"] = ["docs/missing.md"]
+        self.write(".guard/config.json", json.dumps(bad_config))
+        config_patch = (
+            "*** Begin Patch\n"
+            "*** Update File: .guard/config.json\n"
+            "@@\n"
+            '+  "architecture_docs": ["docs/missing.md"]\n'
+            "*** End Patch\n"
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(
+                edit_guard(
+                    self.root,
+                    json.dumps({"tool_name": "apply_patch", "tool_input": {"patch": config_patch}}),
+                ),
+                2,
+            )
+        self.assertIn("missing.md", errors.getvalue())
+
     def test_deleted_contract_docs_block_check_topology_and_push_before_exemption(self):
         self.write(".guard/config.json", json.dumps({"topology": {
             "architecture_docs": ["docs/blueprint.md"],
