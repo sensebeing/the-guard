@@ -43,6 +43,14 @@ def load_policy(
     repo_root = Path(root)
     cfg = config or load_config(repo_root, revision=revision)
     manifest_text = _read_policy_file(repo_root, cfg.manifest_file, revision=revision)
+    if cfg.instruction_file is not None and cfg.instruction_file != cfg.manifest_file:
+        instruction_text = _read_policy_file(
+            repo_root, cfg.instruction_file, revision=revision
+        )
+        if not instruction_text.strip():
+            raise PolicyError(
+                f"Configured instruction_file is empty: {cfg.instruction_file}"
+            )
     yaml_text = _extract_policy_yaml(manifest_text, tags=(cfg.manifest_tag,))
     parsed = _parse_manifest(yaml_text)
     policy = _validate_manifest(parsed, config=cfg)

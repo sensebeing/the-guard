@@ -48,11 +48,13 @@ from .documents import (
     merge_task_blueprint_anchors,
     normalize_task_blueprint_anchors,
     read_document,
+    required_instruction_paths,
     resolve_module_neighbours,
     resolve_scope_modules,
     resolve_task_design_blueprints,
     resolved_contract_paths,
     scoped_boundary_document_paths,
+    validate_required_documents,
 )
 from .session import (
     ReviewSessionState,
@@ -961,6 +963,12 @@ def _snapshot_context(
         tree_entries=entries,
         snapshot_modes=modes,
         loaded_paths_by_input=doc_chains,
+    )
+    validate_required_documents(
+        repo_root,
+        required_instruction_paths(config),
+        scope.head_sha,
+        loaded_documents=doc_bodies,
     )
     documents: dict[str, _SnapshotDocument] = {}
     full_document_paths = []

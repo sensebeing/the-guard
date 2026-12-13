@@ -4533,3 +4533,94 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             policy_prompt = build_review_prompt(repo, policy_scope, policy=updated_policy, config=base_cfg)
             self.assertIn("## Root architecture & agent instructions: CLAUDE.md", policy_prompt)
             self.assertNotIn("# Machine Policy Updated", policy_prompt)
+
+            # 4) Explicitly configured instruction_file must resolve to a readable non-empty file
+            # across load_policy, digest consumers, prompt rendering, and run_architecture_review.
+            _git(repo, "switch", "-c", "valid-symlink-inst", "main")
+            (repo / "docs/root-instructions.md").write_text(
+                "# Root Instructions\nLoaded through safe symlink.\n",
+                encoding="utf-8",
+            )
+            (repo / "CLAUDE.md").unlink()
+            (repo / "CLAUDE.md").symlink_to("docs/root-instructions.md")
+            _git(repo, "add", "CLAUDE.md", "docs/root-instructions.md")
+            _git(repo, "commit", "-m", "point instruction_file through safe symlink")
+            sym_scope = collect_review_scope(repo)
+            sym_cfg = load_config(repo, revision=sym_scope.head_sha)
+            sym_policy = load_policy(repo, revision=sym_scope.head_sha, config=sym_cfg)
+            self.assertTrue(
+                compute_review_contract_digest(
+                    sym_policy, sym_cfg, repo_root=repo, revision=sym_scope.head_sha, scope=sym_scope
+                )
+            )
+            self.assertTrue(
+                session.compute_session_contract_digest(
+                    sym_policy, sym_cfg, repo_root=repo, revision=sym_scope.head_sha, scope=sym_scope
+                )
+            )
+            sym_prompt = build_review_prompt(repo, sym_scope, policy=sym_policy, config=sym_cfg)
+            self.assertIn("Loaded through safe symlink.", sym_prompt)
+
+            fail_env = {**env, "FAIL_IF_INVOKED": "1"}
+            for case, setup_fn in (
+                ("missing", lambda r: (r / "CLAUDE.md").unlink()),
+                ("directory", lambda r: None),
+                ("empty", lambda r: (r / "CLAUDE.md").write_text("   \n", encoding="utf-8")),
+                (
+                    "dir_symlink",
+                    lambda r: (
+                        (r / "CLAUDE.md").unlink(),
+                        (r / "CLAUDE.md").symlink_to("docs"),
+                    ),
+                ),
+            ):
+                with self.subTest(case=case):
+                    _git(repo, "switch", "-C", f"invalid-inst-{case}", "main")
+                    if case == "directory":
+                        cfg_data = json.loads((repo / ".guard/config.json").read_text(encoding="utf-8"))
+                        cfg_data["instruction_file"] = "docs"
+                        (repo / ".guard/config.json").write_text(
+                            json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8"
+                        )
+                    else:
+                        setup_fn(repo)
+                    _git(repo, "add", "-A")
+                    _git(repo, "commit", "-m", f"invalid instruction_file: {case}")
+                    bad_head = _git(repo, "rev-parse", "HEAD")
+                    bad_cfg = load_config(repo, revision=bad_head)
+                    if case == "dir_symlink":
+                        with self.assertRaises(ValueError):
+                            collect_review_scope(repo)
+                        bad_scope = ReviewScope(
+                            base_ref="main",
+                            merge_base=base_sha,
+                            head_sha=bad_head,
+                            changed_files=("CLAUDE.md",),
+                            reviewable_files=("CLAUDE.md",),
+                            submodule_changes=(),
+                            patch_digest="dir-symlink-digest",
+                        )
+                    else:
+                        bad_scope = collect_review_scope(repo)
+                    for rev in (None, bad_scope.head_sha):
+                        with self.assertRaises(Exception) as err:
+                            load_policy(repo, revision=rev, config=bad_cfg)
+                        self.assertEqual(type(err.exception).__name__, "PolicyError")
+                    with self.assertRaises(ValueError):
+                        compute_review_contract_digest(
+                            base_policy, bad_cfg, repo_root=repo, revision=bad_scope.head_sha, scope=bad_scope
+                        )
+                    with self.assertRaises(ValueError):
+                        compute_review_contract_digest(
+                            base_policy, bad_cfg, repo_root=repo, revision=bad_scope.head_sha
+                        )
+                    with self.assertRaises(ValueError):
+                        session.compute_session_contract_digest(
+                            base_policy, bad_cfg, repo_root=repo, revision=bad_scope.head_sha, scope=bad_scope
+                        )
+                    with self.assertRaises(ValueError):
+                        build_review_prompt(repo, bad_scope, policy=base_policy, config=bad_cfg)
+                    with self.assertRaises(ValueError):
+                        run_architecture_review(
+                            repo, scope=bad_scope, config=bad_cfg, policy=base_policy, env=fail_env
+                        )
