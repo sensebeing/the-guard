@@ -13,9 +13,14 @@ from pathlib import Path, PurePosixPath
 from subprocess import CalledProcessError
 from typing import Any
 
-from ..config import GuardConfig, load_config
+from ..config import (
+    GuardConfig,
+    effective_instruction_file,
+    load_config,
+    root_contract_document_paths,
+)
 from ..git_helpers import read_repository_files_batch
-from ..policy import Policy, Rule, load_policy
+from ..policy import Policy, Rule, load_policy, validate_instruction_file
 from .contract import (
     DEFAULT_INCREMENTAL_DIFF_MAX_CHARS,
     MAX_REVIEWER_NOTE_CHARS,
@@ -921,9 +926,15 @@ def _snapshot_context(
     topology_projected = bool(declared_modules.keys() - touched)
 
     architecture_paths = architecture_document_paths(config)
+    root_paths = root_contract_document_paths(config)
+    inst_path = effective_instruction_file(config)
+    separated_manifest = (
+        config.instruction_file is not None
+        and config.instruction_file != config.manifest_file
+    )
     boundary_owners: dict[str, set[str]] = {}
     pointer_candidates: set[str] = set()
-    primary_paths = {config.manifest_file, "ARCHITECTURE.md"}
+    primary_paths = {inst_path, "ARCHITECTURE.md"}
     for module in sorted(touched):
         declaration = declared_modules.get(module, {"path": module})
         inline_docs, pointer_docs = scoped_boundary_document_paths(
@@ -939,7 +950,7 @@ def _snapshot_context(
 
     paths = architecture_paths | boundary_owners.keys()
     ordered_paths = sorted(paths, key=lambda path: (
-        path not in primary_paths, path != config.manifest_file, path not in architecture_paths, path,
+        path not in primary_paths, path != inst_path, path not in architecture_paths, path,
     ))
     existing_ordered = [path for path in ordered_paths if path in modes]
     doc_chains: dict[str, tuple[str, ...]] = {}
@@ -950,6 +961,12 @@ def _snapshot_context(
         tree_entries=entries,
         snapshot_modes=modes,
         loaded_paths_by_input=doc_chains,
+    )
+    validate_instruction_file(
+        repo_root,
+        config,
+        revision=scope.head_sha,
+        loaded_documents=doc_bodies,
     )
     documents: dict[str, _SnapshotDocument] = {}
     full_document_paths = []
@@ -963,22 +980,26 @@ def _snapshot_context(
         chain = doc_chains.get(path, (path,))
         aliases = set(chain)
         source_path = chain[-1]
+        if separated_manifest and path == config.manifest_file:
+            loaded_docs.update(aliases)
+            continue
         architecture_loaded |= path in config.topology.get("architecture_docs", ())
         owners = boundary_owners.get(path, set())
         loaded_boundary_modules.update(
             module for module in owners
-            if path not in {config.manifest_file, "CLAUDE.md"}
+            if path not in (root_paths | {"CLAUDE.md"})
             or path in declared_modules.get(module, {}).get("boundary_docs", ())
         )
         duplicate = bool(loaded_docs & aliases)
         loaded_docs.update(aliases)
-        if path == config.manifest_file:
+        if path == inst_path:
             title = "Root architecture & agent instructions"
-            tag = re.escape(config.manifest_tag)
-            body = re.sub(
-                rf"<!--\s*{tag}:start\s*-->.*?<!--\s*{tag}:end\s*-->",
-                lambda match: "\n" * match.group().count("\n"), body, flags=re.S,
-            )
+            if path == config.manifest_file:
+                tag = re.escape(config.manifest_tag)
+                body = re.sub(
+                    rf"<!--\s*{tag}:start\s*-->.*?<!--\s*{tag}:end\s*-->",
+                    lambda match: "\n" * match.group().count("\n"), body, flags=re.S,
+                )
             if not body.strip():
                 continue
         elif path in architecture_paths:

@@ -920,6 +920,8 @@ def read_repository_file(
                 mode = entry.stdout.split(b" ", 1)[0].decode("ascii")
             if require_regular and mode not in {"100644", "100755"}:
                 raise ValueError(f"Expected a regular file at revision {revision}: {rel_path}")
+            if mode and mode not in {"100644", "100755", "120000"}:
+                raise ValueError(f"Expected a regular file at revision {revision}: {rel_path}")
             if mode == "120000":
                 link = subprocess.run(
                     ["git", "show", f"{revision}:{rel_path}"],

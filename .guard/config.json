@@ -182,7 +182,7 @@
           "src/the_guard/git_helpers.py"
         ],
         "layer": "foundation",
-        "role": "Manifest and engineering rule validation"
+        "role": "Manifest, configured root instruction, and engineering rule validation"
       },
       {
         "path": "src/the_guard/review",

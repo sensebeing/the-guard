@@ -23,13 +23,13 @@ from ..auto_update import (
     compute_package_tree_digest,
     load_auto_update_status,
 )
-from ..config import GuardConfig, load_config
+from ..config import GuardConfig, load_config, root_contract_document_paths
 from ..git_helpers import (
     git_stdout,
     read_repository_files_batch,
     resolve_revision_symlinks,
 )
-from ..policy import Policy, Rule
+from ..policy import Policy, Rule, validate_instruction_file
 from ..topology.configured import rule_applies_to_modules
 from .contract import (
     PROMPT_SKILL_PATH_MARKERS,
@@ -112,44 +112,50 @@ def _snapshot_document_bodies(
     *,
     snapshot_modes: dict[str, str] | None = None,
     tree_entries: dict[str, tuple[str, str]] | None = None,
+    config: GuardConfig | None = None,
 ) -> dict[str, str]:
     documents: dict[str, str] = {}
-    if repo_root is None or not paths:
+    if repo_root is None:
         return documents
-    if revision is not None:
-        entries = tree_entries
-        if snapshot_modes is None and entries is None:
-            entries = _tree_entries(repo_root, paths, revision)
-            modes = {path: mode for path, (mode, _) in entries.items()}
-            existing = sorted(entries)
-        elif snapshot_modes is None:
-            assert entries is not None
-            modes = {path: mode for path, (mode, _) in entries.items()}
-            existing = sorted(path for path in paths if path in entries)
+    if paths:
+        if revision is not None:
+            entries = tree_entries
+            if snapshot_modes is None and entries is None:
+                entries = _tree_entries(repo_root, paths, revision)
+                modes = {path: mode for path, (mode, _) in entries.items()}
+                existing = sorted(entries)
+            elif snapshot_modes is None:
+                assert entries is not None
+                modes = {path: mode for path, (mode, _) in entries.items()}
+                existing = sorted(path for path in paths if path in entries)
+            else:
+                modes = snapshot_modes
+                existing = sorted(path for path in paths if path in modes)
+            if existing:
+                documents = read_repository_files_batch(
+                    repo_root,
+                    existing,
+                    revision=revision,
+                    tree_entries=entries,
+                    snapshot_modes=modes,
+                )
         else:
-            modes = snapshot_modes
-            existing = sorted(path for path in paths if path in modes)
-        if not existing:
-            return documents
-        return read_repository_files_batch(
-            repo_root,
-            existing,
-            revision=revision,
-            tree_entries=entries,
-            snapshot_modes=modes,
+            if snapshot_modes is None:
+                modes = {}
+                existing_set = existing_document_paths(
+                    repo_root, paths, revision, snapshot_modes=modes
+                )
+            else:
+                modes = snapshot_modes
+                existing_set = {path for path in paths if path in modes}
+            for path in sorted(existing_set):
+                body = read_document(repo_root, path, revision, snapshot_modes=modes)
+                if body is not None:
+                    documents[path] = body
+    if config is not None:
+        validate_instruction_file(
+            repo_root, config, revision=revision, loaded_documents=documents
         )
-    if snapshot_modes is None:
-        modes = {}
-        existing_set = existing_document_paths(
-            repo_root, paths, revision, snapshot_modes=modes
-        )
-    else:
-        modes = snapshot_modes
-        existing_set = {path for path in paths if path in modes}
-    for path in sorted(existing_set):
-        body = read_document(repo_root, path, revision, snapshot_modes=modes)
-        if body is not None:
-            documents[path] = body
     return documents
 
 
@@ -176,8 +182,16 @@ def _strip_review_selectors(review: dict[str, Any]) -> None:
         review.pop(key, None)
 
 
-def _root_config_projection(config: GuardConfig) -> dict[str, Any]:
+def _config_digest_dict(config: GuardConfig) -> dict[str, Any]:
+    """Serialize GuardConfig for contract digests without perturbing legacy unseparated configs."""
     payload = asdict(config)
+    if payload.get("instruction_file") is None:
+        payload.pop("instruction_file", None)
+    return payload
+
+
+def _root_config_projection(config: GuardConfig) -> dict[str, Any]:
+    payload = _config_digest_dict(config)
     _strip_review_selectors(payload.get("review", {}))
     topology = payload.get("topology", {})
     topology.pop("modules", None)
@@ -329,31 +343,67 @@ def applicable_policy_rules(
     if scope is None or scope.submodule_changes:
         return policy.rules
     changed = set(scope.changed_files)
+    root_paths = root_contract_document_paths(config)
     eff_rev = revision or scope.head_sha
     if repo_root is not None and eff_rev:
-        doc_paths = {config.manifest_file, *(rule.details for rule in policy.rules)}
-        entries = _tree_entries(repo_root, doc_paths, eff_rev)
+        doc_paths = root_paths | {rule.details for rule in policy.rules}
+        entries = _tree_entries(repo_root, doc_paths | changed, eff_rev)
         modes = {path: mode for path, (mode, _) in entries.items()}
-        symlink_paths = [path for path, mode in modes.items() if mode == "120000"]
+        doc_symlinks = [path for path in doc_paths if modes.get(path) == "120000"]
         chains = (
             resolve_revision_symlinks(
                 repo_root,
-                symlink_paths,
+                doc_symlinks,
                 revision=eff_rev,
                 tree_entries=entries,
                 snapshot_modes=modes,
             )
-            if symlink_paths
+            if doc_symlinks
             else {}
         )
+        changed_symlinks = [
+            path
+            for path in changed
+            if path not in doc_paths and modes.get(path) == "120000"
+        ]
+        if changed_symlinks:
+            try:
+                chains.update(
+                    resolve_revision_symlinks(
+                        repo_root,
+                        changed_symlinks,
+                        revision=eff_rev,
+                        tree_entries=entries,
+                        snapshot_modes=modes,
+                    )
+                )
+            except ValueError:
+                for sym in changed_symlinks:
+                    with suppress(ValueError):
+                        chains.update(
+                            resolve_revision_symlinks(
+                                repo_root,
+                                (sym,),
+                                revision=eff_rev,
+                                tree_entries=entries,
+                                snapshot_modes=modes,
+                            )
+                        )
 
         def _doc_aliases(path: str) -> set[str]:
             return set(chains.get(path, (path,)))
+
+        changed_aliases = set(changed)
+        for path in changed:
+            if path in chains:
+                changed_aliases.update(chains[path])
     else:
         def _doc_aliases(path: str) -> set[str]:
             return {path}
 
-    if _doc_aliases(config.manifest_file) & changed:
+        changed_aliases = changed
+
+    if any(_doc_aliases(path) & changed_aliases for path in root_paths):
         return policy.rules
 
     rule_scope_globs = config.review.get("rule_scope_globs", {})
@@ -406,7 +456,7 @@ def applicable_policy_rules(
     return tuple(
         rule
         for rule in policy.rules
-        if (_doc_aliases(rule.details) & changed)
+        if (_doc_aliases(rule.details) & changed_aliases)
         or any(_tag_matches(tag) for tag in rule.scope)
     )
 
@@ -505,7 +555,8 @@ def scoped_contract_document_paths(
 ) -> set[str]:
     """Return document paths participating in the scoped review contract.
 
-    Always includes the root manifest and touched modules' scoped boundary documents.
+    Always includes the root contract documents (manifest and optional instruction files)
+    and touched modules' scoped boundary documents.
     Global architecture blueprints (such as ``ARCHITECTURE.md``) are included
     only when modified by ``scope.changed_files`` (or via their symlink target
     when snapshot context is supplied), so concurrent upstream updates to global
@@ -552,7 +603,7 @@ def scoped_contract_document_paths(
     else:
         chains = {}
 
-    paths: set[str] = {config.manifest_file}
+    paths: set[str] = root_contract_document_paths(config)
     for module in touched:
         inline_docs, _ = scoped_boundary_document_paths(
             declared_modules.get(module, {"path": module}),
@@ -580,7 +631,7 @@ def _scoped_config_payload(
     branch_delta: BranchConfigDelta | None = None,
 ) -> dict[str, Any]:
     """Keep the reviewed module contract while dropping unrelated module declarations."""
-    payload = asdict(config)
+    payload = _config_digest_dict(config)
     review = payload.setdefault("review", {})
     _strip_review_selectors(review)
     if scope is not None:
@@ -685,18 +736,23 @@ def _scoped_contract_payload(
         symlink_chains=chains,
     )
     documents = _snapshot_document_bodies(
-        repo_root, paths, eff_rev, snapshot_modes=modes, tree_entries=entries
+        repo_root,
+        paths,
+        eff_rev,
+        snapshot_modes=modes,
+        tree_entries=entries,
+        config=config,
     )
     branch_delta: BranchConfigDelta | None = None
     if ".guard/config.json" in scope.changed_files:
         if scope.merge_base == eff_rev:
-            return documents, asdict(config), touched
+            return documents, _config_digest_dict(config), touched
         try:
             base_config = load_config(
                 repo_root, revision=scope.merge_base, allow_historical=True
             )
         except (OSError, RuntimeError, ValueError):
-            return documents, asdict(config), touched
+            return documents, _config_digest_dict(config), touched
         branch_delta = branch_config_delta(base_config, config)
     effective_blueprints = effective_task_blueprint_paths(
         repo_root, scope, config, revision=eff_rev
@@ -772,9 +828,12 @@ def compute_review_contract_digest(
         )
     else:
         documents = _snapshot_document_bodies(
-            repo_root, contract_document_paths(config), revision
+            repo_root,
+            contract_document_paths(config),
+            revision,
+            config=config,
         )
-        config_payload = asdict(config)
+        config_payload = _config_digest_dict(config)
         rules = policy.rules
     return _hash_contract(
         policy, config_payload, documents,
@@ -796,7 +855,10 @@ def compute_session_contract_digest(
     config_payload = _root_config_projection(config)
     eff_rev = revision or (scope.head_sha if scope is not None else None)
     documents = _snapshot_document_bodies(
-        repo_root, {config.manifest_file}, eff_rev
+        repo_root,
+        root_contract_document_paths(config),
+        eff_rev,
+        config=config,
     )
     if scope is not None:
         if repo_root is not None:

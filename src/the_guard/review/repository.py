@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ..config import GuardConfig, load_config
+from ..config import GuardConfig, load_config, root_contract_document_paths
 from ..git_helpers import (
     clean_git_env,
     diff_has_content,
@@ -226,6 +226,7 @@ def is_reviewable_path(
     settings = cfg.review
     if (
         rel_path == ".guard/config.json"
+        or rel_path in root_contract_document_paths(cfg)
         or _is_scope_contract(rel_path, cfg, contract_paths)
         or is_configured_blueprint_path(rel_path, cfg)
     ):

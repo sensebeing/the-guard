@@ -24,6 +24,7 @@ DEFAULT_GITHUB_PUBLISH_MODE = "check-run"
 @dataclass(frozen=True)
 class GuardConfig:
     manifest_file: str = "AGENTS.md"
+    instruction_file: str | None = None
     manifest_tag: str = DEFAULT_MANIFEST_TAG
     detail_dir: str = "docs/standards/rules"
     manifest_schema: str = DEFAULT_SCHEMA
@@ -111,6 +112,12 @@ def validate_config(data: dict[str, Any]) -> GuardConfig:
     for key in ("detail_manifest_ref",):
         if data.get(key) is not None and not isinstance(data[key], str):
             raise ValueError(f"{key} must be a string or null")
+    if data.get("instruction_file") is not None and not _safe_relative_path(
+        data["instruction_file"]
+    ):
+        raise ValueError(
+            "instruction_file must be a safe repository-relative path or null"
+        )
     if "module_doc_roots" in data:
         if not isinstance(data["module_doc_roots"], list) or not all(
             isinstance(x, str) for x in data["module_doc_roots"]
@@ -119,6 +126,16 @@ def validate_config(data: dict[str, Any]) -> GuardConfig:
         data["module_doc_roots"] = tuple(data["module_doc_roots"])
     _validate_sections(data)
     return GuardConfig(**data)
+
+
+def effective_instruction_file(config: GuardConfig) -> str:
+    """Return the root agent instruction path, falling back to manifest_file."""
+    return config.instruction_file or config.manifest_file
+
+
+def root_contract_document_paths(config: GuardConfig) -> set[str]:
+    """Return the deduplicated root contract document paths (manifest and instruction files)."""
+    return {config.manifest_file, effective_instruction_file(config)}
 
 
 def repository_path(root: Path, relative: str) -> Path:

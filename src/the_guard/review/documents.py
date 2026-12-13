@@ -12,7 +12,7 @@ from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ..config import GuardConfig, repository_path
+from ..config import GuardConfig, repository_path, root_contract_document_paths
 from ..git_helpers import (
     BaseFileReader,
     git_stdout,
@@ -30,8 +30,7 @@ _TASK_DESIGN_REFERENCE = re.compile(
 
 
 def architecture_document_paths(config: GuardConfig) -> set[str]:
-    return {
-        config.manifest_file,
+    return root_contract_document_paths(config) | {
         "ARCHITECTURE.md",
         "docs/architecture.md",
         *config.topology.get("architecture_docs", []),
@@ -39,7 +38,7 @@ def architecture_document_paths(config: GuardConfig) -> set[str]:
 
 
 def architecture_blueprint_paths(config: GuardConfig) -> set[str]:
-    return architecture_document_paths(config) - {config.manifest_file}
+    return architecture_document_paths(config) - root_contract_document_paths(config)
 
 
 _SUBPACKAGE_DOC_NAMES = frozenset({"AGENTS.md", "CLAUDE.md", "README.md"})
