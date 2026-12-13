@@ -41,27 +41,6 @@ def architecture_blueprint_paths(config: GuardConfig) -> set[str]:
     return architecture_document_paths(config) - root_contract_document_paths(config)
 
 
-def required_instruction_paths(config: GuardConfig) -> tuple[str, ...]:
-    """Return explicitly configured root instruction paths required at the reviewed snapshot."""
-    return (config.instruction_file,) if config.instruction_file is not None else ()
-
-
-def validate_required_documents(
-    repo_root: Path,
-    paths: Collection[str],
-    revision: str | None,
-    *,
-    loaded_documents: Mapping[str, str],
-) -> None:
-    """Fail closed when any explicitly required document is absent, non-file, or empty."""
-    for path in paths:
-        body = loaded_documents.get(path)
-        if body is None:
-            body = read_repository_file(repo_root, path, revision=revision)
-        if not body.strip():
-            raise ValueError(f"Configured instruction_file is empty: {path}")
-
-
 _SUBPACKAGE_DOC_NAMES = frozenset({"AGENTS.md", "CLAUDE.md", "README.md"})
 
 

@@ -29,7 +29,7 @@ from ..git_helpers import (
     read_repository_files_batch,
     resolve_revision_symlinks,
 )
-from ..policy import Policy, Rule
+from ..policy import Policy, Rule, validate_instruction_file
 from ..topology.configured import rule_applies_to_modules
 from .contract import (
     PROMPT_SKILL_PATH_MARKERS,
@@ -46,10 +46,8 @@ from .documents import (
     existing_document_paths,
     normalize_task_blueprint_anchors,
     read_document,
-    required_instruction_paths,
     resolve_scope_modules,
     scoped_boundary_document_paths,
-    validate_required_documents,
 )
 
 RECEIPT_SCHEMA = "the-guard-receipt/v1"
@@ -114,48 +112,49 @@ def _snapshot_document_bodies(
     *,
     snapshot_modes: dict[str, str] | None = None,
     tree_entries: dict[str, tuple[str, str]] | None = None,
-    required_paths: Collection[str] = (),
+    config: GuardConfig | None = None,
 ) -> dict[str, str]:
     documents: dict[str, str] = {}
-    if repo_root is None or not (paths or required_paths):
+    if repo_root is None:
         return documents
-    if revision is not None:
-        entries = tree_entries
-        if snapshot_modes is None and entries is None:
-            entries = _tree_entries(repo_root, paths, revision)
-            modes = {path: mode for path, (mode, _) in entries.items()}
-            existing = sorted(entries)
-        elif snapshot_modes is None:
-            assert entries is not None
-            modes = {path: mode for path, (mode, _) in entries.items()}
-            existing = sorted(path for path in paths if path in entries)
+    if paths:
+        if revision is not None:
+            entries = tree_entries
+            if snapshot_modes is None and entries is None:
+                entries = _tree_entries(repo_root, paths, revision)
+                modes = {path: mode for path, (mode, _) in entries.items()}
+                existing = sorted(entries)
+            elif snapshot_modes is None:
+                assert entries is not None
+                modes = {path: mode for path, (mode, _) in entries.items()}
+                existing = sorted(path for path in paths if path in entries)
+            else:
+                modes = snapshot_modes
+                existing = sorted(path for path in paths if path in modes)
+            if existing:
+                documents = read_repository_files_batch(
+                    repo_root,
+                    existing,
+                    revision=revision,
+                    tree_entries=entries,
+                    snapshot_modes=modes,
+                )
         else:
-            modes = snapshot_modes
-            existing = sorted(path for path in paths if path in modes)
-        if existing:
-            documents = read_repository_files_batch(
-                repo_root,
-                existing,
-                revision=revision,
-                tree_entries=entries,
-                snapshot_modes=modes,
-            )
-    else:
-        if snapshot_modes is None:
-            modes = {}
-            existing_set = existing_document_paths(
-                repo_root, paths, revision, snapshot_modes=modes
-            )
-        else:
-            modes = snapshot_modes
-            existing_set = {path for path in paths if path in modes}
-        for path in sorted(existing_set):
-            body = read_document(repo_root, path, revision, snapshot_modes=modes)
-            if body is not None:
-                documents[path] = body
-    if required_paths:
-        validate_required_documents(
-            repo_root, required_paths, revision, loaded_documents=documents
+            if snapshot_modes is None:
+                modes = {}
+                existing_set = existing_document_paths(
+                    repo_root, paths, revision, snapshot_modes=modes
+                )
+            else:
+                modes = snapshot_modes
+                existing_set = {path for path in paths if path in modes}
+            for path in sorted(existing_set):
+                body = read_document(repo_root, path, revision, snapshot_modes=modes)
+                if body is not None:
+                    documents[path] = body
+    if config is not None:
+        validate_instruction_file(
+            repo_root, config, revision=revision, loaded_documents=documents
         )
     return documents
 
@@ -742,7 +741,7 @@ def _scoped_contract_payload(
         eff_rev,
         snapshot_modes=modes,
         tree_entries=entries,
-        required_paths=required_instruction_paths(config),
+        config=config,
     )
     branch_delta: BranchConfigDelta | None = None
     if ".guard/config.json" in scope.changed_files:
@@ -832,7 +831,7 @@ def compute_review_contract_digest(
             repo_root,
             contract_document_paths(config),
             revision,
-            required_paths=required_instruction_paths(config),
+            config=config,
         )
         config_payload = _config_digest_dict(config)
         rules = policy.rules
@@ -859,7 +858,7 @@ def compute_session_contract_digest(
         repo_root,
         root_contract_document_paths(config),
         eff_rev,
-        required_paths=required_instruction_paths(config),
+        config=config,
     )
     if scope is not None:
         if repo_root is not None:

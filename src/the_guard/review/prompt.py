@@ -20,7 +20,7 @@ from ..config import (
     root_contract_document_paths,
 )
 from ..git_helpers import read_repository_files_batch
-from ..policy import Policy, Rule, load_policy
+from ..policy import Policy, Rule, load_policy, validate_instruction_file
 from .contract import (
     DEFAULT_INCREMENTAL_DIFF_MAX_CHARS,
     MAX_REVIEWER_NOTE_CHARS,
@@ -48,13 +48,11 @@ from .documents import (
     merge_task_blueprint_anchors,
     normalize_task_blueprint_anchors,
     read_document,
-    required_instruction_paths,
     resolve_module_neighbours,
     resolve_scope_modules,
     resolve_task_design_blueprints,
     resolved_contract_paths,
     scoped_boundary_document_paths,
-    validate_required_documents,
 )
 from .session import (
     ReviewSessionState,
@@ -964,10 +962,10 @@ def _snapshot_context(
         snapshot_modes=modes,
         loaded_paths_by_input=doc_chains,
     )
-    validate_required_documents(
+    validate_instruction_file(
         repo_root,
-        required_instruction_paths(config),
-        scope.head_sha,
+        config,
+        revision=scope.head_sha,
         loaded_documents=doc_bodies,
     )
     documents: dict[str, _SnapshotDocument] = {}

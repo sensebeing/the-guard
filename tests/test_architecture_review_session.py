@@ -57,7 +57,7 @@ from the_guard.config import (
     root_contract_document_paths,
 )
 from the_guard.hooks import main_push_gate
-from the_guard.policy import Policy, Rule, load_policy
+from the_guard.policy import Policy, PolicyError, Rule, load_policy
 from the_guard.topology.configured import check_configured
 from architecture_review_support import (
     ArchitectureReviewTestCase,
@@ -4603,24 +4603,24 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     else:
                         bad_scope = collect_review_scope(repo)
                     for rev in (None, bad_scope.head_sha):
-                        with self.assertRaises(Exception) as err:
+                        with self.assertRaises(PolicyError):
                             load_policy(repo, revision=rev, config=bad_cfg)
-                        self.assertEqual(type(err.exception).__name__, "PolicyError")
-                    with self.assertRaises(ValueError):
+                    expected_exc = ValueError if case == "dir_symlink" else PolicyError
+                    with self.assertRaises(expected_exc):
                         compute_review_contract_digest(
                             base_policy, bad_cfg, repo_root=repo, revision=bad_scope.head_sha, scope=bad_scope
                         )
-                    with self.assertRaises(ValueError):
+                    with self.assertRaises(expected_exc):
                         compute_review_contract_digest(
                             base_policy, bad_cfg, repo_root=repo, revision=bad_scope.head_sha
                         )
-                    with self.assertRaises(ValueError):
+                    with self.assertRaises(expected_exc):
                         session.compute_session_contract_digest(
                             base_policy, bad_cfg, repo_root=repo, revision=bad_scope.head_sha, scope=bad_scope
                         )
-                    with self.assertRaises(ValueError):
+                    with self.assertRaises(expected_exc):
                         build_review_prompt(repo, bad_scope, policy=base_policy, config=bad_cfg)
-                    with self.assertRaises(ValueError):
+                    with self.assertRaises(expected_exc):
                         run_architecture_review(
                             repo, scope=bad_scope, config=bad_cfg, policy=base_policy, env=fail_env
                         )

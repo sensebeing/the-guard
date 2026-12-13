@@ -18,7 +18,7 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
 - `config` validates repository-owned settings (including optional `instruction_file`,
   `review.integration_mode`, `review.github_publish_mode` and `review.rule_scope_globs`) and reads
   committed configuration through `git_helpers`.
-  `policy` validates manifest and rule documents.
+  `policy` validates manifest, configured `instruction_file`, and rule documents.
 - `finding` defines the static diagnostic contract. `git_helpers` owns Git subprocess repository
   isolation, batched tree and blob reads (`BaseFileReader` + `tree_entries_map`), batched snapshot
   symlink resolution (`resolve_revision_symlinks`, resolving `120000` link targets without reading
@@ -147,7 +147,7 @@ Policy meanings live in the installed rule Markdown, not duplicate Python rule d
 Discovery reports observed structure; it never grants ownership or changes declared constraints.
 Review reads committed snapshots. Only the local workflow writes receipts, logs and configuration.
 
-Full prompts read the committed root instructions (`instruction_file`, falling back to `manifest_file` prose; an explicitly configured `instruction_file` must resolve to a readable non-empty file across policy, digest, and prompt consumers), architecture blueprints and touched
+Full prompts read the committed root instructions (`instruction_file`, falling back to `manifest_file` prose; an explicitly configured `instruction_file` is validated by `policy.validate_instruction_file` across policy, digest, and prompt consumers), architecture blueprints and touched
 module scoped boundary documents (emitting a compact single-line pointer for untouched nested
 sub-package boundary docs). `## Declared topology` always projects module entries by scope and
 renders compact JSON (including when `.guard/config.json` is modified by the branch, with a note

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -37,20 +38,36 @@ class Policy:
     rules: tuple[Rule, ...]
 
 
+def validate_instruction_file(
+    repo_root: Path | str,
+    config: GuardConfig,
+    *,
+    revision: str | None = None,
+    loaded_documents: Mapping[str, str] | None = None,
+) -> None:
+    """Fail closed when an explicitly configured instruction_file is missing, non-file, or empty."""
+    path = config.instruction_file
+    if path is None:
+        return
+    body = None if loaded_documents is None else loaded_documents.get(path)
+    if body is None:
+        body = _read_policy_file(Path(repo_root), path, revision=revision)
+    if not body.strip():
+        raise PolicyError(f"Configured instruction_file is empty: {path}")
+
+
 def load_policy(
     root: Path | str, *, revision: str | None = None, config: GuardConfig | None = None
 ) -> Policy:
     repo_root = Path(root)
     cfg = config or load_config(repo_root, revision=revision)
     manifest_text = _read_policy_file(repo_root, cfg.manifest_file, revision=revision)
-    if cfg.instruction_file is not None and cfg.instruction_file != cfg.manifest_file:
-        instruction_text = _read_policy_file(
-            repo_root, cfg.instruction_file, revision=revision
-        )
-        if not instruction_text.strip():
-            raise PolicyError(
-                f"Configured instruction_file is empty: {cfg.instruction_file}"
-            )
+    validate_instruction_file(
+        repo_root,
+        cfg,
+        revision=revision,
+        loaded_documents={cfg.manifest_file: manifest_text},
+    )
     yaml_text = _extract_policy_yaml(manifest_text, tags=(cfg.manifest_tag,))
     parsed = _parse_manifest(yaml_text)
     policy = _validate_manifest(parsed, config=cfg)
