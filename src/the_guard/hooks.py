@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .config import load_config
+from .config import load_config, root_contract_document_paths
 from .git_helpers import GIT_REPO_ENV_VARS, changed_files, clean_git_env, git_ok, resolve_changed_file
 from .policy import PolicyError, load_policy
 from .review.repository import (
@@ -230,9 +230,11 @@ def edit_guard(root: Path | str, input_text: str) -> int:
         return 0
     try:
         cfg = load_config(root)
+        root_contract_paths = root_contract_document_paths(cfg)
         if any(
             rel_path == ".guard/config.json"
             or rel_path in {"AGENTS.md", "CLAUDE.md"}
+            or rel_path in root_contract_paths
             or rel_path.endswith(".md")
             for rel_path in rel_paths
         ):

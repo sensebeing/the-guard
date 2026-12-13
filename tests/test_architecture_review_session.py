@@ -27,8 +27,19 @@ from the_guard.review.engine import (
 )
 from the_guard.review import session
 from the_guard.review.contract import ReviewOutput, ReviewScope
-from the_guard.review.documents import resolve_scope_modules
-from the_guard.review.prompt import _parse_numstat_entries, build_incremental_review_prompt
+from the_guard.review.documents import (
+    architecture_blueprint_paths,
+    architecture_document_paths,
+    resolve_scope_modules,
+)
+from the_guard.review.prompt import (
+    _DocumentBudget,
+    _PriorModuleContextUnavailable,
+    _parse_numstat_entries,
+    _render_module_context_delta,
+    _snapshot_context,
+    build_incremental_review_prompt,
+)
 from the_guard.review.provider import probe_environment, record_provider_cooldown, record_working_provider
 from the_guard.review.repository import (
     _collect_branch_delta,
@@ -39,7 +50,12 @@ from the_guard.review.repository import (
     compute_review_contract_digest,
 )
 from the_guard.review.session import ReviewResult, ReviewRunLogger
-from the_guard.config import GuardConfig, load_config
+from the_guard.config import (
+    GuardConfig,
+    effective_instruction_file,
+    load_config,
+    root_contract_document_paths,
+)
 from the_guard.hooks import main_push_gate
 from the_guard.policy import Policy, Rule, load_policy
 from the_guard.topology.configured import check_configured
@@ -4166,3 +4182,354 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     res = run_architecture_review(repo, env=env)
                     meta = json.loads(Path(res.log_path.replace(".events.jsonl", ".meta.json")).read_text())
                     self.assertEqual((res.mode, meta["full_review_reason"]), ("full", "contract_changed"))
+
+    def test_separated_instruction_and_manifest_file_equivalence(self) -> None:
+        manifest_block = (
+            "<!-- the-guard-policy:start -->\n"
+            "```yaml\n"
+            "schema: the-guard-policy/v1\n"
+            "rules:\n"
+            "  - id: guard.backend-rule\n"
+            "    severity: block\n"
+            "    scope: [backend]\n"
+            "    summary: Backend single owner.\n"
+            "    details: docs/standards/rules/backend-rule.md\n"
+            "    checker: review\n"
+            "  - id: guard.frontend-rule\n"
+            "    severity: block\n"
+            "    scope: [frontend]\n"
+            "    summary: Frontend surface discipline.\n"
+            "    details: docs/standards/rules/frontend-rule.md\n"
+            "    checker: review\n"
+            "  - id: guard.tool-rule\n"
+            "    severity: block\n"
+            "    scope: [tool]\n"
+            "    summary: Tool contract clarity.\n"
+            "    details: docs/standards/rules/tool-rule.md\n"
+            "    checker: review\n"
+            "```\n"
+            "<!-- the-guard-policy:end -->\n"
+        )
+        all_rule_ids = ("guard.backend-rule", "guard.frontend-rule", "guard.tool-rule")
+
+        def write_rule_details(repo: Path, manifest_ref: str) -> None:
+            for rule_id, title in (
+                ("guard.backend-rule", "Backend Rule"),
+                ("guard.frontend-rule", "Frontend Rule"),
+                ("guard.tool-rule", "Tool Rule"),
+            ):
+                slug = rule_id.removeprefix("guard.")
+                path = repo / f"docs/standards/rules/{slug}.md"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    f"---\nid: {rule_id}\ntitle: {title}\nmanifest: {manifest_ref}\n---\n\n# {title}\nBody.\n",
+                    encoding="utf-8",
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.invalid")
+
+            # Start unseparated (manifest_file=CLAUDE.md, instruction_file omitted) to test
+            # backward compatibility and unseparated -> separated transition.
+            (repo / ".guard").mkdir()
+            (repo / ".guard/config.json").write_text(
+                json.dumps(
+                    {
+                        "manifest_file": "CLAUDE.md",
+                        "detail_dir": "docs/standards/rules",
+                        "detail_manifest_ref": "CLAUDE.md#engineering-quality-policy",
+                        "review": {"blueprint_globs": ["docs/**/*.md"]},
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (repo / "CLAUDE.md").write_text(
+                "# Root Instructions\nUnseparated instructions prose.\n\n" + manifest_block,
+                encoding="utf-8",
+            )
+            (repo / "AGENTS.md").symlink_to("CLAUDE.md")
+            write_rule_details(repo, "CLAUDE.md#engineering-quality-policy")
+            (repo / "tools").mkdir()
+            (repo / "tools/helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "unseparated base")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            # Verify unseparated defaults and prompt rendering.
+            unsep_cfg = load_config(repo, revision="HEAD")
+            self.assertIsNone(unsep_cfg.instruction_file)
+            self.assertEqual(effective_instruction_file(unsep_cfg), "CLAUDE.md")
+            self.assertEqual(root_contract_document_paths(unsep_cfg), {"CLAUDE.md"})
+            self.assertNotIn("CLAUDE.md", architecture_blueprint_paths(unsep_cfg))
+
+            _git(repo, "switch", "-c", "transition")
+            (repo / "tools/helper.py").write_text("VALUE = 2\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "edit helper before separation")
+            env, _ = self._make_fake_claude_env(root)
+            prior_run = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((prior_run.verdict, prior_run.mode), ("GO", "full"))
+            prior_session = load_review_session(repo)
+            assert prior_session is not None
+            prior_scope = collect_review_scope(repo)
+            prior_policy = load_policy(repo, revision=prior_scope.head_sha, config=unsep_cfg)
+            unsep_prompt = build_review_prompt(repo, prior_scope, policy=prior_policy, config=unsep_cfg)
+            self.assertIn("## Root architecture & agent instructions: CLAUDE.md", unsep_prompt)
+            self.assertNotIn("<!-- the-guard-policy:start -->", unsep_prompt)
+
+            # Transition branch to separated manifest_file + instruction_file.
+            (repo / "docs/engineering-quality").mkdir(parents=True, exist_ok=True)
+            (repo / "docs/engineering-quality/policy.md").write_text(
+                "# Machine Policy\n\n" + manifest_block,
+                encoding="utf-8",
+            )
+            (repo / "CLAUDE.md").write_text(
+                "# Root Instructions\nSeparated root instructions prose.\n",
+                encoding="utf-8",
+            )
+            write_rule_details(repo, "docs/engineering-quality/policy.md#engineering-quality-policy")
+            (repo / ".guard/config.json").write_text(
+                json.dumps(
+                    {
+                        "manifest_file": "docs/engineering-quality/policy.md",
+                        "instruction_file": "CLAUDE.md",
+                        "detail_dir": "docs/standards/rules",
+                        "detail_manifest_ref": "docs/engineering-quality/policy.md#engineering-quality-policy",
+                        "review": {"blueprint_globs": ["docs/**/*.md"]},
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "separate manifest_file and instruction_file")
+
+            sep_scope = collect_review_scope(repo)
+            sep_cfg = load_config(repo, revision=sep_scope.head_sha)
+            sep_policy = load_policy(repo, revision=sep_scope.head_sha, config=sep_cfg)
+            self.assertIsNotNone(session.branch_config_delta(unsep_cfg, sep_cfg).root_diff)
+            self.assertNotEqual(
+                compute_review_contract_digest(
+                    sep_policy, sep_cfg, repo_root=repo, revision=sep_scope.head_sha, scope=sep_scope
+                ),
+                prior_session.contract_digest,
+            )
+            self.assertNotEqual(
+                session.compute_session_contract_digest(
+                    sep_policy, sep_cfg, repo_root=repo, revision=sep_scope.head_sha, scope=sep_scope
+                ),
+                prior_session.session_contract_digest,
+            )
+            # Direct incremental context delta comparison across unseparated -> separated fails closed
+            # cleanly when rule scope expands (guard.frontend-rule now applicable), and runs cleanly
+            # with no blueprint drift when prior_session already covered all rules.
+            sep_ctx = _snapshot_context(repo, sep_scope, config=sep_cfg)
+            with self.assertRaises(_PriorModuleContextUnavailable):
+                _render_module_context_delta(
+                    sep_ctx, prior_session, None, _DocumentBudget(), sep_cfg, sep_policy
+                )
+            transition_run = run_architecture_review(repo, env=env)
+            transition_meta = json.loads(
+                Path(transition_run.log_path.replace(".events.jsonl", ".meta.json")).read_text()
+            )
+            self.assertEqual(
+                (transition_run.mode, transition_meta["full_review_reason"]),
+                ("full", "contract_changed"),
+            )
+
+            # Also verify _render_module_context_delta succeeds with zero blueprint noise when
+            # prior_config was unseparated and already covered all rules (e.g. edited CLAUDE.md).
+            _git(repo, "switch", "-c", "transition-same-rules", "main")
+            (repo / "CLAUDE.md").write_text(
+                "# Root Instructions\nUnseparated instructions v2.\n\n" + manifest_block,
+                encoding="utf-8",
+            )
+            _git(repo, "commit", "-am", "edit CLAUDE.md before separation")
+            same_rules_prior_run = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual(same_rules_prior_run.verdict, "GO")
+            same_rules_prior_session = load_review_session(repo)
+            assert same_rules_prior_session is not None
+            (repo / "docs/engineering-quality").mkdir(parents=True, exist_ok=True)
+            (repo / "docs/engineering-quality/policy.md").write_text(
+                "# Machine Policy\n\n" + manifest_block,
+                encoding="utf-8",
+            )
+            (repo / "CLAUDE.md").write_text(
+                "# Root Instructions\nSeparated root instructions prose.\n",
+                encoding="utf-8",
+            )
+            write_rule_details(repo, "docs/engineering-quality/policy.md#engineering-quality-policy")
+            (repo / ".guard/config.json").write_text(
+                json.dumps(
+                    {
+                        "manifest_file": "docs/engineering-quality/policy.md",
+                        "instruction_file": "CLAUDE.md",
+                        "detail_dir": "docs/standards/rules",
+                        "detail_manifest_ref": "docs/engineering-quality/policy.md#engineering-quality-policy",
+                        "review": {"blueprint_globs": ["docs/**/*.md"]},
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "separate after CLAUDE.md edit")
+            same_rules_scope = collect_review_scope(repo)
+            same_rules_cfg = load_config(repo, revision=same_rules_scope.head_sha)
+            same_rules_policy = load_policy(
+                repo, revision=same_rules_scope.head_sha, config=same_rules_cfg
+            )
+            same_rules_budget = _DocumentBudget()
+            _render_module_context_delta(
+                _snapshot_context(repo, same_rules_scope, config=same_rules_cfg),
+                same_rules_prior_session,
+                None,
+                same_rules_budget,
+                same_rules_cfg,
+                same_rules_policy,
+            )
+            rendered_delta = "\n".join(same_rules_budget.render())
+            self.assertNotIn("docs/engineering-quality/policy.md", rendered_delta)
+            self.assertNotIn("CLAUDE.md", rendered_delta)
+
+            # Promote separated configuration to main as the clean separated baseline.
+            _git(repo, "switch", "main")
+            _git(repo, "merge", "--ff-only", "transition")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            base_cfg = load_config(repo, revision=base_sha)
+            base_policy = load_policy(repo, revision=base_sha, config=base_cfg)
+            self.assertEqual(
+                root_contract_document_paths(base_cfg),
+                {"docs/engineering-quality/policy.md", "CLAUDE.md"},
+            )
+            self.assertTrue(
+                {"docs/engineering-quality/policy.md", "CLAUDE.md"}
+                <= architecture_document_paths(base_cfg)
+            )
+            self.assertFalse(
+                {"docs/engineering-quality/policy.md", "CLAUDE.md"}
+                & architecture_blueprint_paths(base_cfg)
+            )
+
+            # Baseline helper branch for digest comparison.
+            _git(repo, "switch", "-c", "only-tool")
+            (repo / "tools/helper.py").write_text("VALUE = 3\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "edit tool helper only")
+            tool_scope = collect_review_scope(repo)
+            tool_rules = session.applicable_policy_rules(
+                base_policy, tool_scope, base_cfg, set(), repo_root=repo, revision=tool_scope.head_sha
+            )
+            # Normal tool/backend edit must NOT expand to unrelated frontend rules.
+            self.assertNotIn("guard.frontend-rule", {r.id for r in tool_rules})
+            self.assertIn("guard.backend-rule", {r.id for r in tool_rules})
+            self.assertIn("guard.tool-rule", {r.id for r in tool_rules})
+            base_review_digest = compute_review_contract_digest(
+                base_policy, base_cfg, repo_root=repo, revision=base_sha, scope=tool_scope
+            )
+            base_session_digest = session.compute_session_contract_digest(
+                base_policy, base_cfg, repo_root=repo, revision=base_sha, scope=tool_scope
+            )
+
+            # 1) Edit only CLAUDE.md: all rules apply (including frontend), both digests change,
+            # prompt renders CLAUDE.md as Root instructions and skips policy.md prose duplication.
+            _git(repo, "switch", "-c", "only-claude", "main")
+            (repo / "CLAUDE.md").write_text(
+                "# Root Instructions\nUpdated root instructions prose.\n",
+                encoding="utf-8",
+            )
+            _git(repo, "commit", "-am", "edit CLAUDE.md only")
+            claude_scope = collect_review_scope(repo)
+            self.assertEqual(claude_scope.reviewable_files, ("CLAUDE.md",))
+            claude_rules = session.applicable_policy_rules(
+                base_policy, claude_scope, base_cfg, set(), repo_root=repo, revision=claude_scope.head_sha
+            )
+            self.assertEqual(tuple(r.id for r in claude_rules), all_rule_ids)
+            claude_review_digest = compute_review_contract_digest(
+                base_policy, base_cfg, repo_root=repo, revision=claude_scope.head_sha, scope=claude_scope
+            )
+            claude_session_digest = session.compute_session_contract_digest(
+                base_policy, base_cfg, repo_root=repo, revision=claude_scope.head_sha, scope=claude_scope
+            )
+            self.assertNotEqual(claude_review_digest, base_review_digest)
+            self.assertNotEqual(claude_session_digest, base_session_digest)
+            claude_prompt = build_review_prompt(repo, claude_scope, policy=base_policy, config=base_cfg)
+            self.assertIn("## Root architecture & agent instructions: CLAUDE.md", claude_prompt)
+            self.assertIn("Updated root instructions prose.", claude_prompt)
+            self.assertNotIn("## Architecture blueprint: docs/engineering-quality/policy.md", claude_prompt)
+            self.assertNotIn("# Machine Policy", claude_prompt)
+
+            # 2) Edit only AGENTS.md symlink alias (AGENTS.md -> CLAUDE.md): all rules apply.
+            agents_alias_scope = ReviewScope(
+                base_ref="main",
+                merge_base=base_sha,
+                head_sha=base_sha,
+                changed_files=("AGENTS.md",),
+                reviewable_files=("AGENTS.md",),
+                submodule_changes=(),
+                patch_digest="alias-digest",
+            )
+            agents_rules = session.applicable_policy_rules(
+                base_policy, agents_alias_scope, base_cfg, set(), repo_root=repo, revision=base_sha
+            )
+            self.assertEqual(tuple(r.id for r in agents_rules), all_rule_ids)
+
+            # Reverse symlink direction (CLAUDE.md -> AGENTS.md, editing AGENTS.md) also fails closed.
+            _git(repo, "switch", "-c", "reverse-symlink", "main")
+            (repo / "AGENTS.md").unlink()
+            (repo / "CLAUDE.md").rename(repo / "AGENTS.md")
+            (repo / "CLAUDE.md").symlink_to("AGENTS.md")
+            _git(repo, "add", "AGENTS.md", "CLAUDE.md")
+            _git(repo, "commit", "-m", "reverse symlink")
+            rev_base = _git(repo, "rev-parse", "HEAD")
+            (repo / "AGENTS.md").write_text(
+                "# Root Instructions\nEdited through AGENTS target.\n",
+                encoding="utf-8",
+            )
+            _git(repo, "commit", "-am", "edit AGENTS.md target")
+            rev_scope = collect_review_scope(repo, main_branch=rev_base)
+            self.assertEqual(rev_scope.reviewable_files, ("AGENTS.md",))
+            rev_rules = session.applicable_policy_rules(
+                base_policy, rev_scope, base_cfg, set(), repo_root=repo, revision=rev_scope.head_sha
+            )
+            self.assertEqual(tuple(r.id for r in rev_rules), all_rule_ids)
+
+            # 3) Edit only docs/engineering-quality/policy.md: reviewable without reviewable_prefixes,
+            # all rules apply, both digests change, and policy.md is not duplicated as prose.
+            _git(repo, "switch", "-c", "only-policy", "main")
+            (repo / "docs/engineering-quality/policy.md").write_text(
+                "# Machine Policy Updated\n\n" + manifest_block,
+                encoding="utf-8",
+            )
+            _git(repo, "commit", "-am", "edit manifest_file only")
+            policy_scope = collect_review_scope(repo)
+            self.assertEqual(policy_scope.reviewable_files, ("docs/engineering-quality/policy.md",))
+            policy_head = policy_scope.head_sha
+            updated_policy = load_policy(repo, revision=policy_head, config=base_cfg)
+            policy_rules = session.applicable_policy_rules(
+                updated_policy, policy_scope, base_cfg, set(), repo_root=repo, revision=policy_head
+            )
+            self.assertEqual(tuple(r.id for r in policy_rules), all_rule_ids)
+            self.assertNotEqual(
+                compute_review_contract_digest(
+                    updated_policy, base_cfg, repo_root=repo, revision=policy_head, scope=policy_scope
+                ),
+                base_review_digest,
+            )
+            self.assertNotEqual(
+                session.compute_session_contract_digest(
+                    updated_policy, base_cfg, repo_root=repo, revision=policy_head, scope=policy_scope
+                ),
+                base_session_digest,
+            )
+            policy_prompt = build_review_prompt(repo, policy_scope, policy=updated_policy, config=base_cfg)
+            self.assertIn("## Root architecture & agent instructions: CLAUDE.md", policy_prompt)
+            self.assertNotIn("# Machine Policy Updated", policy_prompt)

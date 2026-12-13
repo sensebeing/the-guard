@@ -14,7 +14,13 @@ from the_guard import __version__
 from benchmarks import guardbench
 from benchmarks.guardbench import build_guardbench_repo, evaluate_deterministic_checks
 from the_guard.cli import main, changed_files
-from the_guard.config import GuardConfig, load_config, validate_config
+from the_guard.config import (
+    GuardConfig,
+    effective_instruction_file,
+    load_config,
+    root_contract_document_paths,
+    validate_config,
+)
 from the_guard.git_helpers import GIT_REPO_ENV_VARS, read_repository_file
 from the_guard.hooks import edit_guard, install_hooks, main_push_gate
 from the_guard.init import initialize
@@ -187,6 +193,61 @@ class ConfigurationTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "rule_scope_globs"):
                 validate_config({"review": {"rule_scope_globs": bad}})
+
+    def test_instruction_file_defaults_validation_and_edit_guard(self):
+        default_cfg = validate_config({})
+        self.assertIsNone(default_cfg.instruction_file)
+        self.assertEqual(effective_instruction_file(default_cfg), default_cfg.manifest_file)
+        self.assertEqual(root_contract_document_paths(default_cfg), {default_cfg.manifest_file})
+
+        null_cfg = validate_config({"manifest_file": "CLAUDE.md", "instruction_file": None})
+        self.assertIsNone(null_cfg.instruction_file)
+        self.assertEqual(effective_instruction_file(null_cfg), "CLAUDE.md")
+        self.assertEqual(root_contract_document_paths(null_cfg), {"CLAUDE.md"})
+
+        sep_cfg = validate_config(
+            {
+                "manifest_file": "docs/engineering-quality/policy.md",
+                "instruction_file": "CLAUDE.md",
+            }
+        )
+        self.assertEqual(effective_instruction_file(sep_cfg), "CLAUDE.md")
+        self.assertEqual(
+            root_contract_document_paths(sep_cfg),
+            {"docs/engineering-quality/policy.md", "CLAUDE.md"},
+        )
+        self.assertTrue(is_reviewable_path("docs/engineering-quality/policy.md", sep_cfg))
+        self.assertTrue(is_reviewable_path("CLAUDE.md", sep_cfg))
+        self.assertTrue(
+            is_reviewable_path("docs/engineering-quality/policy.md", sep_cfg, contract_paths=set())
+        )
+        self.assertTrue(is_reviewable_path("CLAUDE.md", sep_cfg, contract_paths=set()))
+
+        for bad in (
+            "",
+            "   ",
+            123,
+            ["CLAUDE.md"],
+            "../outside.md",
+            "docs/../outside.md",
+            "/abs/path.md",
+            "C:\\abs\\path.md",
+            "dir\\CLAUDE.md",
+            "./CLAUDE.md",
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "instruction_file"):
+                validate_config({"instruction_file": bad})
+
+        # edit_guard validates policy when editing a non-.md manifest_file or custom instruction_file.
+        cfg = json.loads((self.root / ".guard/config.json").read_text())
+        cfg["manifest_file"] = "docs/engineering-quality/policy.yaml"
+        cfg["instruction_file"] = "docs/AGENT_GUIDE.txt"
+        self.write(".guard/config.json", json.dumps(cfg))
+        self.write("docs/engineering-quality/policy.yaml", "broken policy manifest\n")
+        self.write("docs/AGENT_GUIDE.txt", "Root instructions\n")
+        for edited in ("docs/engineering-quality/policy.yaml", "docs/AGENT_GUIDE.txt"):
+            with self.subTest(edited=edited), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(edit_guard(self.root, json.dumps({"path": edited})), 2)
 
     def test_check_and_edit_guard_reject_new_unregistered_source(self):
         self.write(".guard/config.json", json.dumps({"topology": {"enforce_module_dependencies": True}}))

@@ -15,9 +15,9 @@ Layer ceilings do not grant dependencies: each module has a minimal explicit all
 import package exports or CLI. `config.VERSION` owns the version re-exported by the surface.
 
 
-- `config` validates repository-owned settings (including optional `review.integration_mode`,
-  `review.github_publish_mode` and `review.rule_scope_globs`) and reads committed configuration
-  through `git_helpers`.
+- `config` validates repository-owned settings (including optional `instruction_file`,
+  `review.integration_mode`, `review.github_publish_mode` and `review.rule_scope_globs`) and reads
+  committed configuration through `git_helpers`.
   `policy` validates manifest and rule documents.
 - `finding` defines the static diagnostic contract. `git_helpers` owns Git subprocess repository
   isolation, batched tree and blob reads (`BaseFileReader` + `tree_entries_map`), batched snapshot
@@ -86,7 +86,7 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   edits fail closed as applicable). The session digest covers `REVIEW_CONTRACT_VERSION`,
   applicable policy rules' structural metadata (without `detail_body`), global rules, root
   configuration (including `topology.architecture_docs` and `review.rule_scope_globs`) and root
-  instructions (`manifest_file`). Narrative architecture blueprint bodies
+  contract documents (`manifest_file` and optional `instruction_file`). Narrative architecture blueprint bodies
   (`architecture_blueprint_paths`) modified by the branch, touched-module `role` prose edits, and strictly
   upstream applicable rule-detail prose edits preserve an eligible warm session while invalidating
   the receipt and delivering bounded deltas (`## Updated Policy Rules` for rule details) for
@@ -147,7 +147,7 @@ Policy meanings live in the installed rule Markdown, not duplicate Python rule d
 Discovery reports observed structure; it never grants ownership or changes declared constraints.
 Review reads committed snapshots. Only the local workflow writes receipts, logs and configuration.
 
-Full prompts read the committed root manifest prose, architecture blueprints and touched
+Full prompts read the committed root instructions (`instruction_file`, falling back to `manifest_file` prose), architecture blueprints and touched
 module scoped boundary documents (emitting a compact single-line pointer for untouched nested
 sub-package boundary docs). `## Declared topology` always projects module entries by scope and
 renders compact JSON (including when `.guard/config.json` is modified by the branch, with a note
