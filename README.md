@@ -18,7 +18,7 @@ When anyone can generate a working patch with an AI agent, the hard part is keep
 | --- | --- |
 | A coding agent adds an order-status badge by recalculating status rules inside a UI component, or fixes a bug by wrapping a broken query in a retry loop. Unit tests and linters pass, so the shortcut merges into `main`. | The agent reads `AGENTS.md` and module owner docs before editing. `guard check` blocks forbidden imports and SQL ownership violations during edits, and `guard review` runs a separate reviewer agent before merge that cites `guard.single-source-of-truth` and requires a root-cause fix at the owner boundary. |
 
-[中文文档](README.zh-CN.md) · [Quick start](#quick-start) · [Presets & rules](#presets-and-the-14-engineering-quality-rules) · [Workflow](#workflow) · [Configuration](#configuration) · [Setup skill](skills/the-guard-setup/SKILL.md) · [Daily skill](skills/the-guard/SKILL.md) · [Benchmarks](#benchmarks)
+[中文文档](README.zh-CN.md) · [Quick start](#quick-start) · [Presets & rules](#presets-and-the-14-engineering-quality-rules) · [Workflow](#workflow) · [Configuration](#configuration) · [Skill](skills/the-guard/SKILL.md) · [Onboarding guide](skills/the-guard/references/setup.md) · [Benchmarks](#benchmarks)
 
 ## Get started in 30 seconds: paste to your agent
 
@@ -27,8 +27,8 @@ Paste this into Claude Code, Codex, Cursor, Antigravity, or Orca:
 ```text
 Install and set up https://github.com/sensebeing/the-guard for this repository.
 Install the global CLI (`uv tool install git+https://github.com/sensebeing/the-guard`),
-install the skills (`npx skills add sensebeing/the-guard --global --agent '*'` or symlink from a checkout),
-then follow skills/the-guard-setup/SKILL.md to help me choose an onboarding mode (core, full, distill, or hybrid) and verify guard check.
+install the skill (`npx skills add sensebeing/the-guard --global --agent '*'` or symlink from a checkout),
+then follow skills/the-guard/references/setup.md to help me choose an onboarding mode (core, full, distill, or hybrid) and verify guard check.
 ```
 
 ## Why we built it
@@ -58,7 +58,7 @@ outside the project's `.venv`.
 uv tool install git+https://github.com/sensebeing/the-guard
 ```
 
-Install the agent skills (`$the-guard` and `$the-guard-setup`) for Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot, or Windsurf:
+Install the agent skill (`$the-guard`) for Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot, or Windsurf:
 
 ```sh
 npx skills add sensebeing/the-guard --global --agent '*'
@@ -113,9 +113,9 @@ If you maintain a custom `pre-push` hook, resolve the worktree root with
 such as `GIT_DIR` and `GIT_WORK_TREE`. Invoke the global `guard hook main-push-gate --repo-root "$top"`
 with Git's complete stdin update stream.
 
-### 3. Or run the setup skill
+### 3. Or onboard interactively with the skill
 
-Invoke `$the-guard-setup` (or `/the-guard-setup`) in your coding agent to choose `core`, `full`, `distill`, or `hybrid` interactively.
+Invoke `$the-guard` (or `/the-guard`) in your coding agent and follow [skills/the-guard/references/setup.md](skills/the-guard/references/setup.md) to choose `core`, `full`, `distill`, or `hybrid` interactively.
 
 ## Presets and the 14 engineering quality rules
 
@@ -251,7 +251,7 @@ Reproduce Track 1 with python3 benchmarks/guardbench.py; the command uses no mod
 3. Preserve real safety boundaries: Simplification keeps authentication, tenant isolation, concurrency locks, idempotency, and transactional integrity at the write boundary.
 4. Evidence over ceremony: Reviewers must cite concrete file paths and contract violations. When the code is already right, a factual rebuttal (`guard review --note`) resolves the finding without cosmetic edits.
 
-See the [core rule definitions](src/the_guard/presets/rules/architecture-simplicity.md) and the full 14-rule [preset catalog](skills/the-guard-setup/references/preset-catalog.md).
+See the [core rule definitions](src/the_guard/presets/rules/architecture-simplicity.md) and the full 14-rule [preset catalog](skills/the-guard/references/preset-catalog.md).
 
 ## Independent review
 

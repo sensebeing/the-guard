@@ -648,10 +648,9 @@ class AutoUpdateTests(unittest.TestCase):
                 ["git", "-C", str(producer), "config", "user.name", "Test"],
                 check=True,
             )
-            for name in ("the-guard", "the-guard-setup"):
-                skill_dir = producer / "skills" / name
-                skill_dir.mkdir(parents=True)
-                (skill_dir / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+            skill_dir = producer / "skills" / "the-guard"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("# the-guard\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(producer), "add", "."], check=True)
             subprocess.run(
                 ["git", "-C", str(producer), "commit", "-m", "v1"],
@@ -713,11 +712,100 @@ class AutoUpdateTests(unittest.TestCase):
             self.assertEqual(report["source_status"], "updated")
             self.assertEqual(report["head_sha"], expected_sha)
             self.assertTrue((home / ".agents/skills/the-guard").is_symlink())
-            self.assertTrue((home / ".agents/skills/the-guard-setup").is_symlink())
+            self.assertFalse((home / ".agents/skills/the-guard-setup").exists())
+            self.assertFalse((home / ".agents/skills/the-guard-setup").is_symlink())
             self.assertTrue((gemini / "config/skills/the-guard").is_symlink())
             self.assertFalse(unmanaged.is_symlink())
             self.assertEqual(
                 (unmanaged / "custom.txt").read_text(encoding="utf-8"), "keep"
+            )
+
+    def test_sync_global_skills_only_syncs_active_and_safely_cleans_retired_links(
+        self,
+    ) -> None:
+        """Skill sync links only the-guard and unlinks retired symlinks only when targeting checkout/skills."""
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            checkout = root_path / "checkout"
+            (checkout / "skills/the-guard").mkdir(parents=True)
+            (checkout / "skills/the-guard/SKILL.md").write_text(
+                "# the-guard\n", encoding="utf-8"
+            )
+            external_skill = root_path / "external/the-guard-setup"
+            external_skill.mkdir(parents=True)
+            (external_skill / "SKILL.md").write_text("# external\n", encoding="utf-8")
+
+            home = root_path / "home"
+            gemini = root_path / "gemini"
+            agents_skills = home / ".agents/skills"
+            claude_skills = home / ".claude/skills"
+            gemini_skills = gemini / "config/skills"
+            for parent in (agents_skills, claude_skills, gemini_skills):
+                parent.mkdir(parents=True)
+
+            # Dangling retired symlink targeting <checkout>/skills/the-guard-setup must be removed.
+            retired_link = agents_skills / "the-guard-setup"
+            retired_link.symlink_to(checkout / "skills/the-guard-setup")
+            # Relative retired symlink targeting <checkout>/skills/the-guard-setup must also be removed.
+            relative_retired_link = gemini_skills / "the-guard-setup"
+            relative_retired_link.symlink_to(
+                os.path.relpath(checkout / "skills/the-guard-setup", gemini_skills)
+            )
+            # Plain directory at retired name must never be removed.
+            unmanaged_dir = claude_skills / "the-guard-setup"
+            unmanaged_dir.mkdir()
+            (unmanaged_dir / "custom.txt").write_text("keep-dir", encoding="utf-8")
+
+            synced = auto_update.sync_global_skills(
+                checkout, home_dir=home, gemini_dir=gemini
+            )
+            self.assertEqual(
+                synced,
+                [
+                    str(agents_skills / "the-guard"),
+                    str(claude_skills / "the-guard"),
+                    str(gemini_skills / "the-guard"),
+                ],
+            )
+            self.assertFalse(retired_link.is_symlink())
+            self.assertFalse(retired_link.exists())
+            self.assertFalse(relative_retired_link.is_symlink())
+            self.assertFalse(relative_retired_link.exists())
+            self.assertTrue(unmanaged_dir.is_dir())
+            self.assertFalse(unmanaged_dir.is_symlink())
+            self.assertEqual(
+                (unmanaged_dir / "custom.txt").read_text(encoding="utf-8"), "keep-dir"
+            )
+
+            # External symlinks (both live and dangling) must never be removed.
+            external_live = agents_skills / "the-guard-setup"
+            external_live.symlink_to(external_skill)
+            external_dangling = gemini_skills / "the-guard-setup"
+            external_dangling.symlink_to(root_path / "other-checkout/skills/the-guard-setup")
+
+            auto_update.sync_global_skills(checkout, home_dir=home, gemini_dir=gemini)
+            self.assertTrue(external_live.is_symlink())
+            self.assertEqual(external_live.readlink(), external_skill)
+            self.assertTrue(external_dangling.is_symlink())
+            self.assertEqual(
+                external_dangling.readlink(),
+                root_path / "other-checkout/skills/the-guard-setup",
+            )
+
+            status = auto_update.guard_status(
+                version="0.1.0",
+                home_dir=home,
+                state_dir=root_path / "state",
+                gemini_dir=gemini,
+                checkout_dir=None,
+            )
+            self.assertEqual(
+                set(status["skill_links"].keys()),
+                {
+                    str(home.resolve() / ".agents/skills/the-guard"),
+                    str(home.resolve() / ".claude/skills/the-guard"),
+                    str(gemini.resolve() / "config/skills/the-guard"),
+                },
             )
 
     def test_invalid_explicit_checkout_fails_closed(self) -> None:

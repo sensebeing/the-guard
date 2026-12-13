@@ -915,12 +915,16 @@ class ConfigurationTests(unittest.TestCase):
         for manifest in (claude_plugin, cursor_plugin, marketplace["plugins"][0]):
             self.assertEqual(manifest["name"], "the-guard")
             self.assertEqual(manifest["version"], __version__)
-        for rel_skill in ("skills/the-guard", "skills/the-guard-setup"):
-            skill_dir = repo_root / rel_skill
-            self.assertTrue((skill_dir / "SKILL.md").is_file())
-            openai_yaml = (skill_dir / "agents/openai.yaml").read_text(encoding="utf-8")
-            self.assertIn("display_name:", openai_yaml)
-            self.assertIn("default_prompt:", openai_yaml)
+        for manifest in (claude_plugin, cursor_plugin):
+            self.assertEqual(manifest["skills"], ["./skills/the-guard"])
+        self.assertFalse((repo_root / "skills/the-guard-setup").exists())
+        skill_dir = repo_root / "skills/the-guard"
+        self.assertTrue((skill_dir / "SKILL.md").is_file())
+        for ref_name in ("setup.md", "preset-catalog.md", "distillation-guide.md"):
+            self.assertTrue((skill_dir / "references" / ref_name).is_file())
+        openai_yaml = (skill_dir / "agents/openai.yaml").read_text(encoding="utf-8")
+        self.assertIn("display_name:", openai_yaml)
+        self.assertIn("default_prompt:", openai_yaml)
 
     def test_guard_check_warns_when_explicit_local_base_is_behind_origin(self):
         base = self.git("rev-parse", "HEAD")

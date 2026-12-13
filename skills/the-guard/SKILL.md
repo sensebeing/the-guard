@@ -1,12 +1,13 @@
 ---
 name: the-guard
-description: Run the-guard static topology checks, independent pre-merge architecture review, evidence-backed rebuttals, and push receipt verification during daily development.
+description: Onboard repositories to the-guard and run static topology checks, independent pre-merge architecture review, evidence-backed rebuttals, and push receipt verification.
 ---
 
-# Daily development with the-guard
+# Developing and onboarding with the-guard
 
-Use this skill in an onboarded repository. For first-time installation or a change of onboarding
-mode, use [the-guard-setup](../the-guard-setup/SKILL.md). Run commands in the target repository;
+Use this skill for both repository onboarding and daily development. For first-time installation
+or a change of onboarding mode (`core`, `full`, `distill`, or `hybrid`), follow
+[references/setup.md](references/setup.md). Run commands in the target repository;
 its policy and module contracts define the rules, not this skill.
 
 Checks, reviews, and `guard hook` workflows may schedule a non-blocking background update. A
