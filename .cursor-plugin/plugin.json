@@ -16,7 +16,6 @@
     "static-analysis"
   ],
   "skills": [
-    "./skills/the-guard",
-    "./skills/the-guard-setup"
+    "./skills/the-guard"
   ]
 }

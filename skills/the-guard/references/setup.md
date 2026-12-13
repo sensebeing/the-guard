@@ -1,13 +1,8 @@
----
-name: the-guard-setup
-description: Onboard a repository to the-guard engineering policies, architecture topology checks and independent pre-merge agent review, using a preset or codebase-distilled rules.
----
-
 # Set up the-guard
 
 Align the coding agent before implementation, then enforce independent review at integration.
 Work in the user's chosen repository; do not push, publish, or replace existing hooks implicitly.
-For day-to-day checks, reviews, and rebuttals after onboarding, use [the-guard](../the-guard/SKILL.md).
+For day-to-day checks, reviews, and rebuttals after onboarding, use [the-guard](../SKILL.md).
 
 ## Choose the standard
 
@@ -19,8 +14,8 @@ If the user has not already chosen, ask which mode they want:
 3. **Distill**: derive tailored rules and topology from current code and owner contracts.
 4. **Hybrid**: core rules plus codebase-distilled topology and domain constraints.
 
-Use [preset-catalog.md](references/preset-catalog.md) to explain tradeoffs. For distill or hybrid,
-read [distillation-guide.md](references/distillation-guide.md). Do not treat existing technical debt
+Use [preset-catalog.md](preset-catalog.md) to explain tradeoffs. For distill or hybrid,
+read [distillation-guide.md](distillation-guide.md). Do not treat existing technical debt
 as an approved standard or invent module ownership from directory names.
 
 ## Install and align
@@ -44,7 +39,7 @@ guard check --repo-root . --policy-only
 `init` preserves surrounding instructions and refuses to overwrite customized rules. It creates
 `CLAUDE.md -> AGENTS.md` only if that name is free. For an existing policy, configure its manifest
 and detail paths instead of generating a competing manifest. `.guard/config.json` owns topology;
-the policy manifest and rule documents own semantics. Read the [configuration reference](../../README.md#configuration)
+the policy manifest and rule documents own semantics. Read the [configuration reference](../../../README.md#configuration)
 when customizing them.
 
 Have the user review genuinely new domain constraints before making them blocking. Existing authorization

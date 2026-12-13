@@ -20,7 +20,8 @@ from .git_helpers import clean_git_env
 
 AUTO_UPDATE_INTERVAL_SECONDS = 6 * 60 * 60
 AUTO_UPDATE_LOG_MAX_BYTES = 512 * 1024
-SKILL_NAMES = ("the-guard", "the-guard-setup")
+SKILL_NAMES = ("the-guard",)
+RETIRED_SKILL_NAMES = ("the-guard-setup",)
 _BOOT_PACKAGE_DIR = globals().get("_BOOT_PACKAGE_DIR", Path(__file__).resolve().parent)
 PACKAGE_DIR = _BOOT_PACKAGE_DIR
 
@@ -192,6 +193,24 @@ def _discover_checkout(
     return None, False
 
 
+def _skill_parent_dirs(home_dir: Path, gemini_dir: Path) -> tuple[Path, Path, Path]:
+    return (
+        home_dir / ".agents/skills",
+        home_dir / ".claude/skills",
+        gemini_dir / "config/skills",
+    )
+
+
+def _is_checkout_skill_symlink(target: Path, checkout_skills: Path) -> bool:
+    if not target.is_symlink():
+        return False
+    try:
+        resolved = target.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved != checkout_skills and resolved.is_relative_to(checkout_skills)
+
+
 def sync_global_skills(
     checkout: Path,
     *,
@@ -199,11 +218,7 @@ def sync_global_skills(
     gemini_dir: Path,
 ) -> list[str]:
     synced: list[str] = []
-    parents = (
-        home_dir / ".agents/skills",
-        home_dir / ".claude/skills",
-        gemini_dir / "config/skills",
-    )
+    parents = _skill_parent_dirs(home_dir, gemini_dir)
     for skill_name in SKILL_NAMES:
         source = checkout / "skills" / skill_name
         if not source.exists():
@@ -216,6 +231,14 @@ def sync_global_skills(
                 target.unlink(missing_ok=True)
                 target.symlink_to(source)
                 synced.append(str(target))
+    checkout_skills = (checkout / "skills").resolve()
+    for skill_name in RETIRED_SKILL_NAMES:
+        for parent in parents:
+            if not parent.is_dir():
+                continue
+            target = parent / skill_name
+            if _is_checkout_skill_symlink(target, checkout_skills):
+                target.unlink(missing_ok=True)
     return synced
 
 
@@ -261,11 +284,7 @@ def guard_status(
     except RuntimeError:
         checkout = None
     skill_links: dict[str, str] = {}
-    for parent in (
-        resolved_home / ".agents/skills",
-        resolved_home / ".claude/skills",
-        resolved_gemini / "config/skills",
-    ):
+    for parent in _skill_parent_dirs(resolved_home, resolved_gemini):
         for skill_name in SKILL_NAMES:
             target = parent / skill_name
             if target.is_symlink():

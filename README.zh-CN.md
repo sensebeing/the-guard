@@ -18,7 +18,7 @@
 | --- | --- |
 | 编码 Agent 在前端组件里重算了一遍订单状态规则，或者在报错的查询外包了一层重试。单元测试和 Linter 全部通过，这种偷懒补丁被合入 `main`。 | 编码 Agent 动笔前先读取 `AGENTS.md` 与模块职责文档；开发时 `guard check` 拦截越界导入与 SQL 写归属违规；合入前 `guard review` 拉起独立审查 Agent，依据 `guard.single-source-of-truth` 要求在唯一 Owner 边界内从源头修复。 |
 
-[English](README.md) · [快速开始](#快速开始) · [预设与规则](#四档预设与-14-条工程质量规范) · [日常工作流](#日常工作流) · [配置参考](#配置参考) · [接入技能](skills/the-guard-setup/SKILL.md) · [日常技能](skills/the-guard/SKILL.md) · [基准评测](#基准评测)
+[English](README.md) · [快速开始](#快速开始) · [预设与规则](#四档预设与-14-条工程质量规范) · [日常工作流](#日常工作流) · [配置参考](#配置参考) · [技能入口](skills/the-guard/SKILL.md) · [接入指南](skills/the-guard/references/setup.md) · [基准评测](#基准评测)
 
 ## 30 秒上手：复制给你的 Agent
 
@@ -28,7 +28,7 @@
 请为当前仓库安装并配置 https://github.com/sensebeing/the-guard。
 安装全局 CLI（`uv tool install git+https://github.com/sensebeing/the-guard`），
 安装技能（`npx skills add sensebeing/the-guard --global --agent '*'` 或从本地检出目录创建软链），
-然后按 skills/the-guard-setup/SKILL.md 引导我选择接入模式（core、full、distill 或 hybrid）并完成 guard check 验证。
+然后按 skills/the-guard/references/setup.md 引导我选择接入模式（core、full、distill 或 hybrid）并完成 guard check 验证。
 ```
 
 ## 为什么做这个工具
@@ -58,7 +58,7 @@
 uv tool install git+https://github.com/sensebeing/the-guard
 ```
 
-为 Claude Code、Codex、Cursor、Gemini CLI、GitHub Copilot 或 Windsurf 安装技能（`$the-guard` 与 `$the-guard-setup`）：
+为 Claude Code、Codex、Cursor、Gemini CLI、GitHub Copilot 或 Windsurf 安装技能（`$the-guard`）：
 
 ```sh
 npx skills add sensebeing/the-guard --global --agent '*'
@@ -107,7 +107,7 @@ GitHub PR 模式会写入 `.github/workflows/the-guard-review.yml`（含 `checks
 
 ### 3. 或通过技能交互式接入
 
-在编码 Agent 中调用 `$the-guard-setup`（或 `/the-guard-setup`），即可按提示选择 `core`、`full`、`distill` 或 `hybrid` 接入模式。
+在编码 Agent 中调用 `$the-guard`（或 `/the-guard`）并参考 [skills/the-guard/references/setup.md](skills/the-guard/references/setup.md)，即可按提示选择 `core`、`full`、`distill` 或 `hybrid` 接入模式。
 
 ## 四档预设与 14 条工程质量规范
 
@@ -242,7 +242,7 @@ Martian 的 50 个 PR 汇总结果如下：
 3. 守住真实安全边界：简化代码时保留跨信任边界与写入落点上的鉴权、租户隔离、并发锁、幂等与事务完整性保护。
 4. 重证据而非形式：审查必须给出具体代码路径与合同依据；当实现本身正确时，可通过 `guard review --note` 提交证据消除误报，无需做表面修改。
 
-详见[核心规则定义](src/the_guard/presets/rules/architecture-simplicity.md)与完整 14 条规则的[预设目录](skills/the-guard-setup/references/preset-catalog.md)。
+详见[核心规则定义](src/the_guard/presets/rules/architecture-simplicity.md)与完整 14 条规则的[预设目录](skills/the-guard/references/preset-catalog.md)。
 
 ## 独立架构审查
 
