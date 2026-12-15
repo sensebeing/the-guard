@@ -23,18 +23,23 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   isolation, batched tree and blob reads (`BaseFileReader` + `tree_entries_map`), batched snapshot
   symlink resolution (`resolve_revision_symlinks`, resolving `120000` link targets without reading
   regular-file bodies), batched safe snapshot reads (`read_repository_files_batch`), stable
-  patch-ID streaming, local-vs-origin branch staleness checks (`local_branch_behind_origin`), and
+  patch-ID streaming, local-vs-origin branch staleness checks (`local_branch_behind_origin`),
+  `.gitignore`-aware worktree file listing (`list_worktree_files`), and
   changed-line diffs. Snapshot readers reuse their tree inventory across
   preload calls. `policy`, `review/documents`, `review/session`, and `review/prompt` share those
   batched primitives so contract validation, symlink alias resolution, and snapshot body reads stay
   O(1) in Git subprocesses.
 - `topology/imports` owns Python/JS/TS import extraction and longest-prefix module resolution;
-  `paths` owns production exclusions; `discovery` reports inventory; `configured` enforces declared
+  `paths` owns production exclusions; `discovery` reports inventory (using
+  `git_helpers.list_worktree_files` in Git worktrees to respect `.gitignore` while preserving
+  `IGNORED` directory pruning and symlink isolation, and falling back to `os.walk` outside Git
+  worktrees); `configured` enforces declared
   dependencies and layer ceilings at touched import lines and enforces delete-only module retirements.
   Its import-only API compares owner-edge permissions for constraint rechecks.
   `runner` applies installed language diagnostics, batches target snapshot reads and reads baseline
   bodies for files present in the target. `audit` owns dependency evidence for full scans and
-  baseline-aware contract drift. It skips inert assets before reading import evidence and checks
+  baseline-aware contract drift. Full scans filter binary files with an 8 KiB bounded prefix check
+  before reading text. It skips inert assets before reading import evidence and checks
   changed sources and remaining dependency witnesses when ownership is stable. Import permission
   checks reuse parsed imports when the parser input and resolution roots permit it. Audit rechecks production imports
   when dependency, layer, or owner-resolution constraints tighten. `sync` owns the inventory merge

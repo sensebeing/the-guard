@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..config import GuardConfig, load_config
+from ..git_helpers import list_worktree_files
 from .imports import (
     DETERMINISTIC_IMPORT_EXTENSIONS,
     extract_imports,
@@ -56,14 +57,48 @@ LANGUAGES = {
 }
 
 
+def _is_ignored_dir(name: str) -> bool:
+    return name in IGNORED or name.endswith((".egg-info", ".dist-info"))
+
+
 def source_files(root: Path) -> Iterator[Path]:
     root = Path(root).resolve()
+    worktree_files = list_worktree_files(root)
+    if worktree_files is not None:
+        dir_safe: dict[tuple[str, ...], bool] = {(): True}
+        for rel in worktree_files:
+            parts = PurePosixPath(rel).parts
+            parent_parts = parts[:-1]
+            if any(_is_ignored_dir(part) for part in parent_parts):
+                continue
+            safe = dir_safe.get(parent_parts)
+            if safe is None:
+                safe = True
+                current = root
+                prefix: list[str] = []
+                for part in parent_parts:
+                    prefix.append(part)
+                    key = tuple(prefix)
+                    current = current / part
+                    cached = dir_safe.get(key)
+                    if cached is None:
+                        cached = not current.is_symlink()
+                        dir_safe[key] = cached
+                    if not cached:
+                        safe = False
+                        break
+                dir_safe[parent_parts] = safe
+            if not safe:
+                continue
+            path = root / Path(*parts)
+            if not path.is_symlink() and path.is_file():
+                yield path
+        return
     for directory, dirs, files in os.walk(root):
         dirs[:] = sorted(
             d
             for d in dirs
-            if d not in IGNORED
-            and not d.endswith((".egg-info", ".dist-info"))
+            if not _is_ignored_dir(d)
             and not (Path(directory) / d).is_symlink()
         )
         for name in sorted(files):

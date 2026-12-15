@@ -182,6 +182,23 @@ def _list_tree_entries(
     return entries
 
 
+def list_worktree_files(root: Path) -> list[str] | None:
+    """List tracked and non-ignored untracked worktree paths relative to ``root``."""
+    root_real = Path(root).resolve()
+    inside = git_stdout(
+        root_real, [*_SNAPSHOT_GIT, "rev-parse", "--is-inside-work-tree"]
+    )
+    if inside is None or inside.strip() != "true":
+        return None
+    output = git_stdout(
+        root_real,
+        [*_SNAPSHOT_GIT, "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+    )
+    if output is None:
+        return None
+    return sorted(set(filter(None, output.split("\0"))))
+
+
 def tree_entries_map(
     root: Path, paths: Iterable[str], revision: str | None,
 ) -> dict[str, tuple[str, str]]:

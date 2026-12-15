@@ -22,6 +22,7 @@ from the_guard.topology import (
     sync_topology,
 )
 from the_guard.topology.configured import check_configured
+from the_guard.topology.discovery import source_files
 from the_guard.topology import audit as topology_audit
 from the_guard.topology import configured as topology_configured
 from the_guard.git_helpers import BaseFileReader, BaseFileEntry, _compute_changed_lines
@@ -1887,3 +1888,136 @@ import '../orca-workspace/index.ts';
                     topology_configured.rule_applies_to_modules(rule, {module}),
                     expected,
                 )
+
+    def test_source_files_and_audit_respect_gitignore_and_track_semantics(self):
+        self.config(
+            {
+                "enforce_module_dependencies": True,
+                "modules": [{"path": "packages/a", "dependencies": []}],
+            }
+        )
+        self.write(".gitignore", "outputs/\nsamples/\n*.bak\n")
+        self.write("packages/a/main.py", "value = 1\n")
+        self.write("packages/a/deleted.py", "gone = 1\n")
+        self.write("outputs/forced.py", "forced = 1\n")
+        self.git("add", ".gitignore", ".guard/config.json", "packages/a/main.py", "packages/a/deleted.py")
+        self.git("add", "-f", "outputs/forced.py")
+        self.git("commit", "-m", "baseline with gitignore and force-tracked file")
+
+        # Ignored untracked source & binary assets, unignored untracked source, and unstaged deletion.
+        self.write("outputs/ignored.py", "ignored = 1\n")
+        samples_bin = self.root / "samples/photo.bin"
+        samples_bin.parent.mkdir(parents=True, exist_ok=True)
+        samples_bin.write_bytes(b"\x00\x01\x02binary")
+        self.write("packages/a/scratch.bak", "temp = 1\n")
+        self.write("packages/untracked/new_mod.py", "fresh = 1\n")
+        (self.root / "packages/a/deleted.py").unlink()
+
+        root_real = self.root.resolve()
+        rels = {p.relative_to(root_real).as_posix() for p in source_files(self.root)}
+        self.assertIn("packages/a/main.py", rels)
+        self.assertIn("packages/untracked/new_mod.py", rels)
+        self.assertIn("outputs/forced.py", rels)
+        self.assertNotIn("outputs/ignored.py", rels)
+        self.assertNotIn("samples/photo.bin", rels)
+        self.assertNotIn("packages/a/scratch.bak", rels)
+        self.assertNotIn("packages/a/deleted.py", rels)
+        self.assertNotIn(".guard/config.json", rels)
+
+        discovered = {m["path"] for m in discover_topology(self.root)["modules"]}
+        self.assertEqual(discovered, {"packages/a", "packages/untracked", "outputs"})
+
+        # Removing the force-tracked and unignored untracked files leaves only gitignored files,
+        # which must not trigger unregistered_modules or fail audit_topology.
+        self.git("rm", "-f", "outputs/forced.py")
+        (self.root / "packages/untracked/new_mod.py").unlink()
+        report = audit_topology(self.root)
+        self.assertEqual(report["unregistered_modules"], [])
+        self.assertTrue(report["passed"], report)
+
+    def test_source_files_handles_subdirs_non_git_fallback_and_symlinked_parents(self):
+        self.write(".gitignore", "packages/a/ignored_dir/\n")
+        self.write("packages/a/ok.py", "ok = 1\n")
+        self.write("packages/a/sub/inside.py", "inside = 1\n")
+        self.write("packages/b/other.py", "other = 1\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "baseline packages")
+        self.write("packages/a/ignored_dir/skip.py", "skip = 1\n")
+        self.write("packages/a/untracked.py", "fresh = 1\n")
+
+        # Subdirectory invocation stays scoped and respects .gitignore.
+        sub_root = (self.root / "packages/a").resolve()
+        sub_rels = {p.relative_to(sub_root).as_posix() for p in source_files(sub_root)}
+        self.assertEqual(sub_rels, {"ok.py", "sub/inside.py", "untracked.py"})
+
+        # Replacing a tracked parent directory with a symlink prevents traversal into external files.
+        with tempfile.TemporaryDirectory() as external:
+            external_dir = Path(external)
+            (external_dir / "inside.py").write_text("escaped = 1\n")
+            shutil.rmtree(self.root / "packages/a/sub")
+            (self.root / "packages/a/sub").symlink_to(external_dir)
+            root_rels = {p.relative_to(self.root.resolve()).as_posix() for p in source_files(self.root)}
+            self.assertNotIn("packages/a/sub/inside.py", root_rels)
+            sub_rels_after = {p.relative_to(sub_root).as_posix() for p in source_files(sub_root)}
+            self.assertNotIn("sub/inside.py", sub_rels_after)
+
+        # Outside a Git worktree, source_files falls back to os.walk while still pruning IGNORED dirs.
+        with tempfile.TemporaryDirectory() as non_git_tmp:
+            non_git = Path(non_git_tmp).resolve()
+            (non_git / ".gitignore").write_text("ignored_dir/\n")
+            (non_git / "pkg").mkdir()
+            (non_git / "pkg/main.py").write_text("x = 1\n")
+            (non_git / "ignored_dir").mkdir()
+            (non_git / "ignored_dir/keep.py").write_text("y = 2\n")
+            (non_git / ".venv").mkdir()
+            (non_git / ".venv/skip.py").write_text("z = 3\n")
+            non_git_rels = {p.relative_to(non_git).as_posix() for p in source_files(non_git)}
+            self.assertEqual(non_git_rels, {".gitignore", "pkg/main.py", "ignored_dir/keep.py"})
+
+    def test_audit_topology_uses_bounded_binary_sniff_and_scans_large_text_fully(self):
+        self.config(
+            {
+                "enforce_module_dependencies": True,
+                "modules": [
+                    {"path": "packages/a", "dependencies": []},
+                    {"path": "packages/b", "dependencies": []},
+                ],
+            }
+        )
+        self.write("packages/b/api.py", "value = 1\n")
+        # >8 KiB binary file with NUL in the prefix and a decoy import past 8 KiB.
+        binary_path = self.root / "packages/a/asset.py"
+        binary_path.parent.mkdir(parents=True, exist_ok=True)
+        binary_payload = b"\x89PNG\x00" + (b"x" * 16384) + b"\nfrom packages.b.api import value\n"
+        binary_path.write_bytes(binary_payload)
+        # >8 KiB pure-text Python file with an unauthorized import past 8 KiB.
+        padding = "# padding line\n" * 700  # >10 KiB
+        self.write("packages/a/large.py", padding + "from packages.b.api import value\n")
+
+        read_sizes: list[int] = []
+        real_open = Path.open
+        resolved_binary = binary_path.resolve()
+
+        def tracking_open(path_obj, mode="r", *args, **kwargs):
+            handle = real_open(path_obj, mode, *args, **kwargs)
+            if path_obj.resolve() == resolved_binary and "b" in mode:
+                real_read = handle.read
+
+                def bounded_read(size=-1):
+                    read_sizes.append(size)
+                    return real_read(size)
+
+                handle.read = bounded_read
+            return handle
+
+        with (
+            patch.object(Path, "read_bytes", side_effect=AssertionError("full read_bytes forbidden")),
+            patch.object(Path, "open", autospec=True, side_effect=tracking_open),
+        ):
+            report = audit_topology(self.root)
+
+        self.assertEqual(read_sizes, [topology_audit._BINARY_SNIFF_BYTES])
+        self.assertFalse(report["passed"])
+        finding_paths = {f["path"] for f in report["findings"]}
+        self.assertEqual(finding_paths, {"packages/a/large.py"})
+        self.assertEqual(report["findings"][0]["line"], 701)

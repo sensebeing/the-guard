@@ -40,6 +40,12 @@ INERT_MODULE_FILE_EXTENSIONS = {
     ".bin", ".wasm", ".sqlite", ".db",
 }
 _EVIDENCE_BATCH_SIZE = 128
+_BINARY_SNIFF_BYTES = 8192
+
+
+def _is_text_file(path: Path) -> bool:
+    with path.open("rb") as handle:
+        return b"\x00" not in handle.read(_BINARY_SNIFF_BYTES)
 
 
 def _is_inert_module_file(path: str) -> bool:
@@ -64,7 +70,7 @@ def audit_topology(
     all_text_files = sorted(
         p.relative_to(root).as_posix()
         for p in source_files(root)
-        if b"\x00" not in p.read_bytes()
+        if _is_text_file(p)
     )
     _, stale = _dependency_evidence(
         config, all_text_files, lambda p: (root / p).read_text(errors="replace")
