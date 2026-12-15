@@ -754,7 +754,7 @@ def changed_files(
         outputs.append(result.stdout)
     return sorted(
         {
-            os.fsdecode(path)
+            path.decode("utf-8")
             for output in outputs
             for path in output.split(b"\0")
             if path
