@@ -22,9 +22,15 @@ from the_guard.topology import (
     sync_topology,
 )
 from the_guard.topology.configured import check_configured
+from the_guard.topology.discovery import source_files
 from the_guard.topology import audit as topology_audit
 from the_guard.topology import configured as topology_configured
-from the_guard.git_helpers import BaseFileReader, BaseFileEntry, _compute_changed_lines
+from the_guard.git_helpers import (
+    BaseFileEntry,
+    BaseFileReader,
+    _compute_changed_lines,
+    list_worktree_files,
+)
 from the_guard.topology.imports import (
     DETERMINISTIC_IMPORT_EXTENSIONS,
     _module_stem,
@@ -1887,3 +1893,380 @@ import '../orca-workspace/index.ts';
                     topology_configured.rule_applies_to_modules(rule, {module}),
                     expected,
                 )
+
+    def test_source_files_and_audit_respect_gitignore_and_track_semantics(self):
+        self.config(
+            {
+                "enforce_module_dependencies": True,
+                "modules": [{"path": "packages/a", "dependencies": []}],
+            }
+        )
+        self.write(".gitignore", "outputs/\nsamples/\n*.bak\n")
+        self.write("packages/a/main.py", "value = 1\n")
+        self.write("packages/a/deleted.py", "gone = 1\n")
+        self.write("outputs/forced.py", "forced = 1\n")
+        self.git("add", ".gitignore", ".guard/config.json", "packages/a/main.py", "packages/a/deleted.py")
+        self.git("add", "-f", "outputs/forced.py")
+        self.git("commit", "-m", "baseline with gitignore and force-tracked file")
+
+        # Ignored untracked source & binary assets, unignored untracked source, and unstaged deletion.
+        self.write("outputs/ignored.py", "ignored = 1\n")
+        samples_bin = self.root / "samples/photo.bin"
+        samples_bin.parent.mkdir(parents=True, exist_ok=True)
+        samples_bin.write_bytes(b"\x00\x01\x02binary")
+        self.write("packages/a/scratch.bak", "temp = 1\n")
+        self.write("packages/untracked/new_mod.py", "fresh = 1\n")
+        (self.root / "packages/a/deleted.py").unlink()
+
+        root_real = self.root.resolve()
+        rels = {p.relative_to(root_real).as_posix() for p in source_files(self.root)}
+        self.assertIn("packages/a/main.py", rels)
+        self.assertIn("packages/untracked/new_mod.py", rels)
+        self.assertIn("outputs/forced.py", rels)
+        self.assertNotIn("outputs/ignored.py", rels)
+        self.assertNotIn("samples/photo.bin", rels)
+        self.assertNotIn("packages/a/scratch.bak", rels)
+        self.assertNotIn("packages/a/deleted.py", rels)
+        self.assertNotIn(".guard/config.json", rels)
+
+        discovered = {m["path"] for m in discover_topology(self.root)["modules"]}
+        self.assertEqual(discovered, {"packages/a", "packages/untracked", "outputs"})
+
+        # Removing the force-tracked and unignored untracked files leaves only gitignored files,
+        # which must not trigger unregistered_modules or fail audit_topology.
+        self.git("rm", "-f", "outputs/forced.py")
+        (self.root / "packages/untracked/new_mod.py").unlink()
+        report = audit_topology(self.root)
+        self.assertEqual(report["unregistered_modules"], [])
+        self.assertTrue(report["passed"], report)
+
+    def test_source_files_handles_subdirs_non_git_fallback_and_symlinked_parents(self):
+        self.write(".gitignore", "packages/a/ignored_dir/\n")
+        self.write("packages/a/ok.py", "ok = 1\n")
+        self.write("packages/a/sub/inside.py", "inside = 1\n")
+        self.write("packages/b/other.py", "other = 1\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "baseline packages")
+        self.write("packages/a/ignored_dir/skip.py", "skip = 1\n")
+        self.write("packages/a/untracked.py", "fresh = 1\n")
+
+        # Subdirectory invocation stays scoped and respects .gitignore.
+        sub_root = (self.root / "packages/a").resolve()
+        sub_rels = {p.relative_to(sub_root).as_posix() for p in source_files(sub_root)}
+        self.assertEqual(sub_rels, {"ok.py", "sub/inside.py", "untracked.py"})
+
+        # Replacing a tracked parent directory with a symlink prevents traversal into external files.
+        with tempfile.TemporaryDirectory() as external:
+            external_dir = Path(external)
+            (external_dir / "inside.py").write_text("escaped = 1\n")
+            shutil.rmtree(self.root / "packages/a/sub")
+            (self.root / "packages/a/sub").symlink_to(external_dir)
+            root_rels = {p.relative_to(self.root.resolve()).as_posix() for p in source_files(self.root)}
+            self.assertNotIn("packages/a/sub/inside.py", root_rels)
+            sub_rels_after = {p.relative_to(sub_root).as_posix() for p in source_files(sub_root)}
+            self.assertNotIn("sub/inside.py", sub_rels_after)
+
+        # Outside a Git worktree, source_files falls back to os.walk while still pruning IGNORED dirs.
+        with tempfile.TemporaryDirectory() as non_git_tmp:
+            non_git = Path(non_git_tmp).resolve()
+            (non_git / ".gitignore").write_text("ignored_dir/\n")
+            (non_git / "pkg").mkdir()
+            (non_git / "pkg/main.py").write_text("x = 1\n")
+            (non_git / "ignored_dir").mkdir()
+            (non_git / "ignored_dir/keep.py").write_text("y = 2\n")
+            (non_git / ".venv").mkdir()
+            (non_git / ".venv/skip.py").write_text("z = 3\n")
+            non_git_rels = {p.relative_to(non_git).as_posix() for p in source_files(non_git)}
+            self.assertEqual(non_git_rels, {".gitignore", "pkg/main.py", "ignored_dir/keep.py"})
+
+    def test_audit_topology_uses_bounded_binary_sniff_and_scans_large_text_fully(self):
+        self.config(
+            {
+                "enforce_module_dependencies": True,
+                "modules": [
+                    {"path": "packages/a", "dependencies": []},
+                    {"path": "packages/b", "dependencies": []},
+                ],
+            }
+        )
+        self.write("packages/b/api.py", "value = 1\n")
+        # >8 KiB binary file with NUL in the prefix and a decoy import past 8 KiB.
+        binary_path = self.root / "packages/a/asset.py"
+        binary_path.parent.mkdir(parents=True, exist_ok=True)
+        binary_payload = b"\x89PNG\x00" + (b"x" * 16384) + b"\nfrom packages.b.api import value\n"
+        binary_path.write_bytes(binary_payload)
+        # Binary-only directory must not produce an unregistered module.
+        bin_only_path = self.root / "packages/binonly/blob.py"
+        bin_only_path.parent.mkdir(parents=True, exist_ok=True)
+        bin_only_path.write_bytes(b"\x89PNG\x00binary")
+        # >8 KiB pure-text Python file with an unauthorized import past 8 KiB.
+        padding = "# padding line\n" * 700  # >10 KiB
+        self.write("packages/a/large.py", padding + "from packages.b.api import value\n")
+
+        read_sizes: list[int] = []
+        text_opens: list[str] = []
+        real_open = Path.open
+        resolved_binary = binary_path.resolve()
+
+        def tracking_open(path_obj, mode="r", *args, **kwargs):
+            if path_obj.resolve() == resolved_binary and "b" not in mode:
+                text_opens.append(mode)
+            handle = real_open(path_obj, mode, *args, **kwargs)
+            if path_obj.resolve() == resolved_binary and "b" in mode:
+                real_read = handle.read
+
+                def bounded_read(size=-1):
+                    read_sizes.append(size)
+                    return real_read(size)
+
+                handle.read = bounded_read
+            return handle
+
+        with (
+            patch.object(Path, "read_bytes", side_effect=AssertionError("full read_bytes forbidden")),
+            patch.object(Path, "open", autospec=True, side_effect=tracking_open),
+        ):
+            report = audit_topology(self.root)
+
+        self.assertEqual(read_sizes, [topology_audit._BINARY_SNIFF_BYTES])
+        self.assertEqual(text_opens, [])
+        self.assertEqual(report["unregistered_modules"], [])
+        self.assertFalse(report["passed"])
+        finding_paths = {f["path"] for f in report["findings"]}
+        self.assertEqual(finding_paths, {"packages/a/large.py"})
+        self.assertEqual(report["findings"][0]["line"], 701)
+        self.assertNotIn(
+            "packages/binonly",
+            {m["path"] for m in discover_topology(self.root)["modules"]},
+        )
+
+    def test_late_nul_binary_does_not_suppress_stale_dependencies(self):
+        self.config(
+            {
+                "enforce_module_dependencies": True,
+                "modules": [
+                    {"path": "packages/a", "dependencies": ["packages/b"]},
+                    {"path": "packages/b", "dependencies": []},
+                ],
+            }
+        )
+        self.write("packages/a/main.py", "from packages.b.api import value\n")
+        self.write("packages/b/api.py", "value = 1\n")
+        late_nul = self.root / "packages/a/payload.dat"
+        late_nul.write_bytes((b"A" * 10000) + b"\x00" + (b"B" * 256))
+        self.git("add", ".")
+        self.git("commit", "-m", "baseline with late-NUL binary")
+        base = self.git("rev-parse", "HEAD")
+
+        self.write("packages/a/main.py", "value = 1\n")
+        report = audit_topology(self.root)
+        self.assertFalse(report["passed"])
+        self.assertEqual(
+            report["stale_dependencies"],
+            [{"module": "packages/a", "unused_dependency": "packages/b"}],
+        )
+        drift = check_contract_drift(self.root, ["packages/a/main.py"], base=base)
+        self.assertEqual(
+            [f.message for f in drift],
+            ["Stale dependency 'packages/a' -> 'packages/b'; remove the unused declared dependency."],
+        )
+
+    def test_list_worktree_files_fails_closed_on_git_errors_and_preserves_raw_paths(self):
+        self.write("packages/a/ok.py", "ok = 1\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "baseline")
+
+        # Listing failure or timeout in a confirmed worktree must raise, never fall back to os.walk.
+        real_run = subprocess.run
+        for failure in ("returncode", "timeout"):
+            with self.subTest(failure=failure):
+                def failing_run(args, *rest, **kwargs):
+                    if "ls-files" in args:
+                        if failure == "timeout":
+                            raise subprocess.TimeoutExpired(args, 30)
+                        return subprocess.CompletedProcess(args, 128, b"", b"fatal: index corrupt\n")
+                    return real_run(args, *rest, **kwargs)
+
+                with patch("subprocess.run", side_effect=failing_run):
+                    with self.assertRaisesRegex(ValueError, "Cannot list Git worktree files"):
+                        list_worktree_files(self.root)
+                    with self.assertRaisesRegex(ValueError, "Cannot list Git worktree files"):
+                        list(source_files(self.root))
+
+        # Carriage-return and non-UTF-8 raw byte filenames survive NUL-delimited byte decoding losslessly.
+        raw_non_utf8 = b"packages/a/raw_\xff.py"
+        cr_path = b"packages/a/line\rbreak.py"
+
+        def raw_listing_run(args, *rest, **kwargs):
+            if "ls-files" in args:
+                return subprocess.CompletedProcess(
+                    args, 0, cr_path + b"\0" + raw_non_utf8 + b"\0", b""
+                )
+            return real_run(args, *rest, **kwargs)
+
+        with patch("subprocess.run", side_effect=raw_listing_run):
+            listed = list_worktree_files(self.root)
+        self.assertEqual(
+            listed,
+            sorted([os.fsdecode(cr_path), os.fsdecode(raw_non_utf8)]),
+        )
+
+        # Real carriage-return file on disk is also returned intact by source_files.
+        self.write("packages/a/has\rcr.py", "x = 1\n")
+        root_real = self.root.resolve()
+        rels = {p.relative_to(root_real).as_posix() for p in source_files(self.root)}
+        self.assertIn("packages/a/has\rcr.py", rels)
+
+        # Non-Git fallback works even under a non-English caller locale because the probe pins LC_ALL=C.
+        probe_envs: list[dict[str, str]] = []
+
+        def capturing_run(args, *rest, **kwargs):
+            if "rev-parse" in args:
+                probe_envs.append(dict(kwargs.get("env") or {}))
+            return real_run(args, *rest, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as non_git_tmp,
+            patch.dict(
+                os.environ,
+                {"LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8", "LANGUAGE": "zh_CN:de"},
+            ),
+            patch("subprocess.run", side_effect=capturing_run),
+        ):
+            non_git = Path(non_git_tmp).resolve()
+            (non_git / "pkg").mkdir()
+            (non_git / "pkg/main.py").write_text("x = 1\n")
+            self.assertIsNone(list_worktree_files(non_git))
+            self.assertEqual(
+                {p.relative_to(non_git).as_posix() for p in source_files(non_git)},
+                {"pkg/main.py"},
+            )
+        self.assertTrue(probe_envs)
+        self.assertTrue(
+            all(env.get("LC_ALL") == "C" and env.get("LANGUAGE") == "C" for env in probe_envs)
+        )
+
+    def test_contract_drift_detects_stale_dependency_when_deleting_cr_named_source(self):
+        self.config(
+            {
+                "enforce_module_dependencies": True,
+                "modules": [
+                    {"path": "packages/a", "dependencies": ["packages/b"]},
+                    {"path": "packages/b", "dependencies": []},
+                ],
+            }
+        )
+        cr_source = "packages/a/use\rdep.py"
+        self.write(cr_source, "from packages.b.api import value\n")
+        self.write("packages/a/keep.py", "keep = 1\n")
+        self.write("packages/b/api.py", "value = 1\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "baseline with carriage-return importing file")
+        base = self.git("rev-parse", "HEAD")
+
+        # Deleting the last importing CR-named file reports stale dependency in both worktree and snapshot modes.
+        (self.root / cr_source).unlink()
+        expected = [
+            "Stale dependency 'packages/a' -> 'packages/b'; remove the unused declared dependency."
+        ]
+        self.assertEqual(
+            [f.message for f in check_contract_drift(self.root, [], base=base)],
+            expected,
+        )
+        self.git("add", "-A")
+        self.git("commit", "-m", "delete carriage-return importing file")
+        self.assertEqual(
+            [f.message for f in check_contract_drift(self.root, [], base=base, revision="HEAD")],
+            expected,
+        )
+
+    def test_contract_drift_excludes_staged_removal_with_ignored_local_copy(self):
+        topology = {
+            "enforce_module_dependencies": True,
+            "modules": [
+                {"path": "packages/a", "dependencies": ["packages/b"]},
+                {"path": "packages/single.py", "dependencies": ["packages/b"]},
+                {"path": "packages/b", "dependencies": []},
+            ],
+        }
+        self.config(topology)
+        self.write("packages/a/main.py", "from packages.b.api import value\n")
+        self.write("packages/a/keep.py", "keep = 1\n")
+        self.write("packages/single.py", "from packages.b.api import value\n")
+        self.write("packages/b/api.py", "value = 1\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "baseline with directory and single-file modules")
+        base = self.git("rev-parse", "HEAD")
+
+        # Remove importing files from the index while retaining ignored local copies on disk.
+        self.write(".gitignore", "packages/a/main.py\npackages/single.py\n")
+        self.git("rm", "--cached", "packages/a/main.py", "packages/single.py")
+        self.assertTrue((self.root / "packages/a/main.py").is_file())
+        self.assertTrue((self.root / "packages/single.py").is_file())
+
+        # Incremental worktree mode detects both directory and single-file stale dependencies.
+        inc_findings = check_contract_drift(self.root, [], base=base)
+        self.assertEqual(
+            sorted(f.message for f in inc_findings),
+            [
+                "Stale dependency 'packages/a' -> 'packages/b'; remove the unused declared dependency.",
+                "Stale dependency 'packages/single.py' -> 'packages/b'; remove the unused declared dependency.",
+            ],
+        )
+        # Committed snapshot isolation remains unaffected by staged/dirty worktree changes.
+        self.assertEqual(
+            check_contract_drift(self.root, [], base=base, revision="HEAD"),
+            [],
+        )
+
+        # Non-incremental worktree mode (module set changed) also respects Git membership.
+        self.write("packages/c/mod.py", "c = 1\n")
+        topology_non_inc = {
+            "enforce_module_dependencies": True,
+            "modules": [
+                *topology["modules"],
+                {"path": "packages/c", "dependencies": []},
+            ],
+        }
+        self.config(topology_non_inc)
+        non_inc_findings = check_contract_drift(self.root, [".guard/config.json"], base=base)
+        self.assertEqual(
+            sorted(f.message for f in non_inc_findings),
+            [
+                "Stale dependency 'packages/a' -> 'packages/b'; remove the unused declared dependency.",
+                "Stale dependency 'packages/single.py' -> 'packages/b'; remove the unused declared dependency.",
+            ],
+        )
+
+    def test_discovery_and_sync_derive_boundary_docs_from_git_inventory(self):
+        self.config(
+            {
+                "modules": [
+                    {"path": "packages/a", "boundary_docs": ["docs/explicit.md"]},
+                ]
+            }
+        )
+        self.write("docs/explicit.md", "# Explicit doc\n")
+        self.write(".gitignore", "packages/a/README.md\n")
+        self.write("packages/a/main.py", "value = 1\n")
+        self.git("add", ".guard/config.json", "docs/explicit.md", ".gitignore", "packages/a/main.py")
+        self.git("commit", "-m", "baseline without ignored README")
+
+        # Ignored untracked README.md must not be auto-discovered or persisted by sync.
+        self.write("packages/a/README.md", "# Local ignored notes\n")
+        discovered = {m["path"]: m for m in discover_topology(self.root)["modules"]}
+        self.assertEqual(discovered["packages/a"]["boundary_docs"], [])
+        synced = sync_topology(self.root)
+        synced_a = next(m for m in synced["modules"] if m["path"] == "packages/a")
+        self.assertEqual(synced_a["boundary_docs"], ["docs/explicit.md"])
+
+        # Force-tracking the ignored README.md makes it part of Git inventory and eligible for discovery/sync.
+        self.git("add", "-f", "packages/a/README.md")
+        discovered_forced = {m["path"]: m for m in discover_topology(self.root)["modules"]}
+        self.assertEqual(discovered_forced["packages/a"]["boundary_docs"], ["packages/a/README.md"])
+        synced_forced = sync_topology(self.root)
+        synced_forced_a = next(m for m in synced_forced["modules"] if m["path"] == "packages/a")
+        self.assertEqual(
+            synced_forced_a["boundary_docs"],
+            ["docs/explicit.md", "packages/a/README.md"],
+        )

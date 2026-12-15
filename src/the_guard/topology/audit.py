@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..finding import Finding
-from ..git_helpers import BaseFileReader, compute_changed_lines, git_ok, git_stdout, submodule_paths
+from ..git_helpers import (
+    BaseFileReader,
+    compute_changed_lines,
+    git_ok,
+    git_stdout,
+    git_stdout_bytes,
+    submodule_paths,
+)
 from ..config import GuardConfig, load_config, repository_path
 from .configured import check_module_imports
-from .discovery import IGNORED, discover_topology, source_files
+from .discovery import (
+    _BINARY_SNIFF_BYTES,
+    discover_module_candidates,
+    is_ignored_dir,
+    is_text_content,
+    is_text_file,
+    source_files,
+    visible_worktree_files,
+)
 from .imports import (
     DETERMINISTIC_IMPORT_EXTENSIONS,
     extract_imports,
@@ -64,15 +80,15 @@ def audit_topology(
     all_text_files = sorted(
         p.relative_to(root).as_posix()
         for p in source_files(root)
-        if b"\x00" not in p.read_bytes()
+        if is_text_file(p)
     )
     _, stale = _dependency_evidence(
         config, all_text_files, lambda p: (root / p).read_text(errors="replace")
     )
     unregistered = sorted(
-        m["path"]
-        for m in discover_topology(root, config)["modules"]
-        if m["path"] not in modules
+        path
+        for path in discover_module_candidates(root, config, all_text_files)
+        if path not in modules
     )
     missing = _missing_docs(root, config)
     retired = sorted(p for p, module in modules.items() if module.get("retired", False))
@@ -182,10 +198,12 @@ def _snapshot_paths(
     """Inventory snapshot paths, or only blob paths when files_only is set."""
     if paths is not None and not paths:
         return set()
-    output = git_stdout(
+    output = git_stdout_bytes(
         root,
         [
             "git",
+            "-c",
+            "core.fsmonitor=false",
             "ls-tree",
             *(["-r"] if recursive else []),
             "-z",
@@ -197,9 +215,10 @@ def _snapshot_paths(
     if output is None:
         raise ValueError(f"Cannot inspect module paths at {revision}")
     result = set()
-    for entry in output.split("\0"):
-        metadata, separator, path = entry.partition("\t")
-        if separator and (not files_only or metadata.split()[1:2] == ["blob"]):
+    for entry in output.split(b"\0"):
+        metadata, separator, raw_path = entry.partition(b"\t")
+        if separator and (not files_only or metadata.split()[1:2] == [b"blob"]):
+            path = os.fsdecode(raw_path)
             result.add(path)
             if paths is not None and not recursive and not files_only:
                 # With nested pathspecs, ls-tree can emit children in place of a tree.
@@ -261,25 +280,42 @@ def _tightened_import_scope(
     return tightened, False
 
 
-def _module_inventory(root: Path, revision: str | None, paths: set[str] | None) -> set[str]:
+def _module_inventory(
+    root: Path,
+    revision: str | None,
+    paths: set[str] | None,
+    *,
+    worktree_inventory: Callable[[], set[str]] | None = None,
+) -> set[str]:
     if revision is not None:
         return _snapshot_paths(root, revision, paths, recursive=True, files_only=True)
-    roots = [root] if paths is None else [repository_path(root, path) for path in paths]
+    if paths is not None and not paths:
+        return set()
+    inventory = (
+        worktree_inventory()
+        if worktree_inventory is not None
+        else {p.relative_to(root).as_posix() for p in source_files(root)}
+    )
+    if paths is None:
+        return set(inventory)
     return {
-        p.relative_to(root).as_posix()
-        for source in roots
-        for p in ([source] if source.is_file() else source_files(source))
-        if not p.is_symlink()
+        rel
+        for rel in inventory
+        if any(rel == prefix or rel.startswith(f"{prefix}/") for prefix in paths)
     }
+
+
+def _decode_nul_paths(raw: bytes) -> list[str]:
+    return [os.fsdecode(entry) for entry in raw.split(b"\0") if entry]
 
 
 def _dependency_changes(
     root: Path, base: str, revision: str | None, modules: set[str], hints: Sequence[str]
-) -> tuple[set[str], set[str]]:
-    """Collect touched paths and tracked paths whose worktree visibility may differ."""
+) -> tuple[set[str], set[str], set[str]]:
+    """Collect touched paths, visibility-divergent paths, and Git worktree members."""
     module_paths = sorted(modules)
     pathspecs = [f":(literal){module}" for module in module_paths]
-    diff = git_stdout(root, [
+    diff = git_stdout_bytes(root, [
         "git", "-c", "core.fsmonitor=false", "diff", "--name-only", "--no-renames",
         "--ignore-submodules=none", "-z", base,
         *([revision] if revision is not None else []), "--", *pathspecs,
@@ -287,16 +323,16 @@ def _dependency_changes(
     if diff is None:
         raise ValueError("Cannot inspect changed module files against baseline")
     paths = set(hints)
-    paths.update(filter(None, diff.split("\0")))
+    paths.update(_decode_nul_paths(diff))
     if revision is not None:
-        return paths, set()
-    indexed = git_stdout(root, [
-        "git", "ls-files", "-v", "--stage", "--cached", "--others",
+        return paths, set(), set()
+    indexed = git_stdout_bytes(root, [
+        "git", "-c", "core.fsmonitor=false", "ls-files", "-v", "--stage", "--cached", "--others",
         "--exclude-standard", "-z", "--", *pathspecs,
     ])
     # Conversion attributes can make Git report clean content that differs from raw source.
-    raw_sources = git_stdout(root, [
-        "git", "ls-files", "--cached", "-z", "--", *pathspecs,
+    raw_sources = git_stdout_bytes(root, [
+        "git", "-c", "core.fsmonitor=false", "ls-files", "--cached", "-z", "--", *pathspecs,
         *[
             f":(exclude,literal,attr:!filter !ident !working-tree-encoding){module}"
             for module in module_paths
@@ -304,38 +340,43 @@ def _dependency_changes(
     ])
     if indexed is None or raw_sources is None:
         raise ValueError("Cannot inspect working-tree module files")
-    paths.update(filter(None, raw_sources.split("\0")))
-    different_inventory = set()
-    for record in filter(None, indexed.split("\0")):
-        status, entry = record[0], record[2:]
-        if status == "?":
-            paths.add(entry)
+    paths.update(_decode_nul_paths(raw_sources))
+    different_inventory: set[str] = set()
+    worktree_members: set[str] = set()
+    for record in indexed.split(b"\0"):
+        if not record:
             continue
-        metadata, _, path = entry.partition("\t")
+        status = chr(record[0])
+        entry = record[2:]
+        if status == "?":
+            rel = os.fsdecode(entry)
+            paths.add(rel)
+            worktree_members.add(rel)
+            continue
+        metadata, _, raw_path = entry.partition(b"\t")
+        if not raw_path:
+            continue
+        path = os.fsdecode(raw_path)
+        worktree_members.add(path)
         # Git diff can omit working-tree changes to these index entries.
         if status.islower() or status == "S":
             paths.add(path)
-        if metadata.startswith("120000 ") or _has_pruned_directory(path):
+        if metadata.startswith(b"120000 ") or _has_pruned_directory(path):
             different_inventory.add(path)
-    return paths, different_inventory
+    return paths, different_inventory, worktree_members
 
 
 def _has_pruned_directory(path: str) -> bool:
-    return any(
-        part in IGNORED or part.endswith((".egg-info", ".dist-info"))
-        for part in path.split("/")[:-1]
-    )
+    return any(is_ignored_dir(part) for part in PurePosixPath(path).parts[:-1])
 
 
-def _worktree_source_is_visible(root: Path, module: str, path: str) -> bool:
-    if path != module and _has_pruned_directory(path.removeprefix(module + "/")):
-        return False
-    current = root / path
-    return all(
-        not entry.is_symlink()
-        for entry in (current, *current.parents)
-        if entry != root and entry.is_relative_to(root)
-    )
+def _visible_worktree_subset(
+    root: Path, candidates: set[str], worktree_members: set[str]
+) -> set[str]:
+    return {
+        p.relative_to(root).as_posix()
+        for p in visible_worktree_files(root, sorted(candidates & worktree_members))
+    }
 
 
 def _non_binary_sources(
@@ -349,7 +390,7 @@ def _non_binary_sources(
             reader.preload(batch)
         for path in batch:
             text = read(path)
-            if text is not None and "\x00" not in text:
+            if is_text_content(text):
                 yield path, text
 
 
@@ -374,6 +415,7 @@ def _incremental_stale_dependencies(
     reader: BaseFileReader,
     snapshot_reader: BaseFileReader | None,
     read_current: Callable[[str], str | None],
+    worktree_inventory: Callable[[], set[str]] | None = None,
 ) -> list[tuple[str, str]]:
     """Find newly unused declared edges from changed sources and remaining witnesses."""
     declared = {
@@ -387,8 +429,15 @@ def _incremental_stale_dependencies(
     revision = snapshot_reader.base if snapshot_reader is not None else None
     module_paths = list(modules)
     changed_by_module: dict[str, set[str]] = {}
-    changed_paths, different_inventory = _dependency_changes(
+    changed_paths, different_inventory, worktree_members = _dependency_changes(
         root, base, revision, set(declared), changed_files
+    )
+    visible_worktree = (
+        set()
+        if snapshot_reader is not None
+        else _visible_worktree_subset(
+            root, changed_paths | different_inventory, worktree_members
+        )
     )
     for path in changed_paths:
         if _is_inert_module_file(path):
@@ -407,7 +456,7 @@ def _incremental_stale_dependencies(
         owner = owner_module(path, module_paths)
         if owner is None or not (owner in changed_by_module or added_dependencies.get(owner)):
             continue
-        if not _worktree_source_is_visible(root, owner, path):
+        if path not in visible_worktree:
             # A blob excluded by the worktree inventory contributes only on the base side.
             changed_by_module.setdefault(owner, set()).add(path)
 
@@ -444,7 +493,7 @@ def _incremental_stale_dependencies(
         current_paths = (
             [path for path in paths if path in snapshot_sources]
             if snapshot_reader is not None
-            else [path for path in paths if _worktree_source_is_visible(root, module, path)]
+            else [path for path in paths if path in visible_worktree]
         )
         after = list(_non_binary_sources(current_paths, read_current))
         old_imports = {
@@ -461,7 +510,9 @@ def _incremental_stale_dependencies(
             continue
 
         current_files = _evidence_inventory(
-            _module_inventory(root, revision, {module}), module_paths, module
+            _module_inventory(root, revision, {module}, worktree_inventory=worktree_inventory),
+            module_paths,
+            module,
         )
         base_files = _evidence_inventory(
             _module_inventory(root, base, {module}), module_paths, module
@@ -530,11 +581,11 @@ def _full_stale_dependencies(
         ]
         reader.preload(baseline_candidates)
         baseline_files = [
-            path for path in baseline_candidates if "\x00" not in (reader.read(path) or "")
+            path for path in baseline_candidates if is_text_content(reader.read(path))
         ]
         old_observed, _ = _dependency_evidence(baseline, baseline_files, reader.read)
     stale_files = [
-        path for path in evidence_candidates if "\x00" not in (read_current(path) or "")
+        path for path in evidence_candidates if is_text_content(read_current(path))
     ]
     _, stale = _dependency_evidence(
         config, stale_files, read_current, coverage_files=baseline_files,
@@ -673,7 +724,19 @@ def check_contract_drift(
         if snapshot_reader is not None:
             return snapshot_reader.read(path)
         current = repository_path(root, path)
-        return current.read_text(errors="replace") if current.is_file() else None
+        if not current.is_file() or not is_text_file(current):
+            return None
+        return current.read_text(errors="replace")
+
+    cached_worktree_inventory: set[str] | None = None
+
+    def get_worktree_inventory() -> set[str]:
+        nonlocal cached_worktree_inventory
+        if cached_worktree_inventory is None:
+            cached_worktree_inventory = {
+                p.relative_to(root).as_posix() for p in source_files(root)
+            }
+        return cached_worktree_inventory
 
     module_paths = list(modules)
     incremental = (
@@ -691,24 +754,36 @@ def check_contract_drift(
             if set(modules[module].get("dependencies", []))
             != set(old_modules.get(module, {}).get("dependencies", []))
         }
-        changed_paths, _ = (
+        changed_paths, _, worktree_members = (
             _dependency_changes(root, base, revision, set(modules), changed_files)
-            if available and modules else (changed_files, set())
+            if available and modules else (changed_files, set(), set())
         )
         changed_owned = {
             path for path in changed_paths
             if not _is_inert_module_file(path) and owner_module(path, module_paths) is not None
         }
+        visible_changed = (
+            set()
+            if snapshot_reader is not None or not available
+            else _visible_worktree_subset(root, changed_owned, worktree_members)
+        )
         if available:
             reader.preload(changed_owned)
         if snapshot_reader is not None:
             snapshot_reader.preload(changed_owned)
         for path in sorted(changed_owned):
-            text = read_current(path)
+            text = (
+                read_current(path)
+                if snapshot_reader is not None or not available or path in visible_changed
+                else None
+            )
             if not available or reader.read(path) != text:
                 candidates.add(owner_module(path, module_paths))
     inventory = _module_inventory(
-        root, revision, None if scan_all_callers else candidates | tightened
+        root,
+        revision,
+        None if scan_all_callers else candidates | tightened,
+        worktree_inventory=get_worktree_inventory,
     )
     # Inert documents and data carry no import edges; other text keeps extract_imports coverage.
     if scan_all_callers:
@@ -734,11 +809,11 @@ def check_contract_drift(
         import_paths = import_candidates
     else:
         import_paths = [
-            p for p in import_candidates if "\x00" not in (read_current(p) or "")
+            p for p in import_candidates if is_text_content(read_current(p))
         ]
     for path in import_paths:
         text = read_current(path)
-        if text is None or "\x00" in text:
+        if not is_text_content(text):
             continue
         prior_text = reader.read(path) if baseline_has_retirements else None
         findings.extend(
@@ -759,6 +834,7 @@ def check_contract_drift(
             root, config, modules, old_modules, changed_files,
             reader=reader if reader.exact else BaseFileReader(root, base, base_submodules, exact=True),
             snapshot_reader=snapshot_reader, read_current=read_current,
+            worktree_inventory=get_worktree_inventory,
         )
     elif candidates:
         stale = _full_stale_dependencies(

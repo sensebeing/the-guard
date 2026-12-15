@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import os
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
@@ -16,6 +17,7 @@ from ..config import GuardConfig, repository_path, root_contract_document_paths
 from ..git_helpers import (
     BaseFileReader,
     git_stdout,
+    git_stdout_bytes,
     read_repository_file,
     resolve_revision_symlinks,
     tree_entries_map,
@@ -303,10 +305,16 @@ def _configured_blueprint_paths(root: Path, config: GuardConfig, revision: str) 
     patterns, ledgers = _blueprint_filters(config)
     if not patterns:
         return set()
-    entries = git_stdout(root, ["git", "ls-tree", "-r", "--name-only", "-z", revision])
+    entries = git_stdout_bytes(
+        root, ["git", "-c", "core.fsmonitor=false", "ls-tree", "-r", "--name-only", "-z", revision]
+    )
     if entries is None:
         raise ValueError(f"Cannot inventory configured task blueprints at {revision}")
-    return {path for path in entries.split("\0") if _matches_blueprint(path, patterns, ledgers)}
+    return {
+        path
+        for raw in entries.split(b"\0")
+        if raw and _matches_blueprint(path := os.fsdecode(raw), patterns, ledgers)
+    }
 
 
 def resolved_contract_paths(
@@ -539,16 +547,20 @@ def resolve_task_design_blueprints(
     for revision in reviewed_commits if blueprint_globs else ():
         if revision == head_sha:
             continue
-        changed = git_stdout(
+        changed = git_stdout_bytes(
             repo_root,
             [
-                "git", "diff", "--name-only", "-z", "--no-renames",
+                "git", "-c", "core.fsmonitor=false", "diff", "--name-only", "-z", "--no-renames",
                 f"{base_sha}...{revision}", "--", "*.md",
             ],
         )
         if changed is None:
             raise ValueError(f"Cannot inspect task blueprint changes at {base_sha}...{revision}")
-        historical_changes.extend(path for path in changed.split("\0") if matches_blueprint(path))
+        historical_changes.extend(
+            path
+            for raw in changed.split(b"\0")
+            if raw and matches_blueprint(path := os.fsdecode(raw))
+        )
     readers = {
         revision: _SnapshotDocuments(repo_root, revision)
         for revision in dict.fromkeys((base_sha, *reviewed_commits, head_sha))

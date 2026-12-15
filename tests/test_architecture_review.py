@@ -72,7 +72,7 @@ from the_guard.review.runner import (
     _summarize_stream_line,
 )
 from the_guard.config import load_config, GuardConfig
-from the_guard.git_helpers import GIT_REPO_ENV_VARS, git_stdout
+from the_guard.git_helpers import GIT_REPO_ENV_VARS, git_stdout_bytes
 from the_guard.review.documents import (
     _SnapshotDocuments,
     boundary_document_paths,
@@ -80,6 +80,7 @@ from the_guard.review.documents import (
     existing_document_paths,
     read_document,
     resolve_task_design_blueprints,
+    resolved_contract_paths,
 )
 from the_guard.review.session import ReviewSessionState, compute_review_contract_digest
 from the_guard.policy import PolicyError, load_policy
@@ -427,10 +428,80 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             )
             self.assertFalse({path for path, _ in reads} & set(stable[1:]))
 
-            with patch("the_guard.git_helpers.git_stdout", wraps=git_stdout) as tree:
+            with patch("the_guard.git_helpers.git_stdout_bytes", wraps=git_stdout_bytes) as tree:
                 self.assertEqual(existing_document_paths(repo, stable, target), set(stable))
             tree_calls = [call.args[1] for call in tree.call_args_list]
             self.assertEqual(tree_calls, [["git", "-c", "core.fsmonitor=false", "ls-tree", "-z", "-r", "-t", target]])
+
+    def test_cr_named_blueprint_symlink_stays_reviewable_past_tree_threshold(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._init_repo(Path(td))
+            (repo / ".guard").mkdir()
+            (repo / ".guard/config.json").write_text(
+                json.dumps({"review": {"blueprint_globs": ["docs/blueprints/*.md"]}})
+            )
+            blueprint_dir = repo / "docs/blueprints"
+            blueprint_dir.mkdir(parents=True)
+            for index in range(130):
+                (blueprint_dir / f"item-{index:03d}.md").write_text(f"# Item {index}\n")
+            (repo / "notes").mkdir()
+            target_file = repo / "notes/plan-target.txt"
+            target_file.write_text("Initial target\n")
+            cr_link = "docs/blueprints/plan\rlink.md"
+            (repo / cr_link).symlink_to("../../notes/plan-target.txt")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "Seed >128 blueprints with CR-named symlink")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            target_file.write_text("Updated target\n")
+            _git(repo, "commit", "-am", "Edit CR blueprint symlink target only")
+            head = _git(repo, "rev-parse", "HEAD")
+
+            config = load_config(repo)
+            self.assertIn("notes/plan-target.txt", resolved_contract_paths(repo, config, head))
+            scope = collect_review_scope(repo, main_branch=base, head_ref=head, config=config)
+            self.assertFalse(scope.is_exempt)
+            selection = resolve_task_design_blueprints(
+                repo, scope.changed_files, base_sha=base, head_sha=head, config=config
+            )
+            preview = next(doc for doc in selection.previews if doc.path == cr_link)
+            self.assertTrue(preview.follows_symlink)
+            self.assertTrue(preview.has_modifications)
+            self.assertEqual(preview.baseline_body, "Initial target\n")
+            self.assertEqual(preview.head_body, "Updated target\n")
+
+    def test_main_push_gate_fails_closed_on_non_utf8_source_filename(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._init_repo(Path(td))
+            base = _git(repo, "rev-parse", "HEAD")
+            base_tree_raw = subprocess.run(
+                ["git", "ls-tree", "-z", base], cwd=repo, check=True, capture_output=True
+            ).stdout
+            blob_oid = subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=repo,
+                input=b"#!/bin/sh\necho ok\n",
+                check=True,
+                capture_output=True,
+            ).stdout.strip()
+            new_tree_input = base_tree_raw + b"100644 blob " + blob_oid + b"\tbad_\xff.sh\0"
+            new_tree = subprocess.run(
+                ["git", "mktree", "-z"],
+                cwd=repo,
+                input=new_tree_input,
+                check=True,
+                capture_output=True,
+            ).stdout.decode("ascii").strip()
+            head = subprocess.run(
+                ["git", "commit-tree", new_tree, "-p", base, "-m", "Non-UTF-8 shell source"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            update = f"refs/heads/topic {head} refs/heads/main {base}\n"
+            with self.assertRaises(UnicodeDecodeError):
+                main_push_gate(repo, update)
 
     def test_implicit_readme_and_symlink_targets_are_reviewable_contract_changes(self):
         with tempfile.TemporaryDirectory() as td:
@@ -517,12 +588,15 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             _git(repo, "commit", "-m", "Write design and other Markdown")
             head = _git(repo, "rev-parse", "HEAD")
             with patch("the_guard.review.documents.git_stdout") as git, patch(
+                "the_guard.review.documents.git_stdout_bytes"
+            ) as git_raw, patch(
                 "the_guard.review.documents._task_design_references"
             ) as references:
                 selection = resolve_task_design_blueprints(repo, paths, base_sha=base, head_sha=head)
                 self.assertEqual(selection.previews, [])
                 self.assertEqual(selection.anchor_snapshots, [])
                 git.assert_not_called()
+                git_raw.assert_not_called()
                 references.assert_not_called()
             config = GuardConfig(review={"blueprint_globs": ["docs/design.md", "docs/reference.md", "docs/ledger.md"],
                                          "operational_ledgers": ["docs/ledger.md"]})
