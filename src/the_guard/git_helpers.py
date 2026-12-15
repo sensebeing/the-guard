@@ -101,6 +101,29 @@ def git_stdout(cwd: Path, command: list[str]) -> str | None:
     return completed.stdout
 
 
+def git_bytes(
+    cwd: Path, command: Sequence[str]
+) -> subprocess.CompletedProcess[bytes] | None:
+    try:
+        return subprocess.run(
+            command,
+            cwd=cwd,
+            capture_output=True,
+            env=clean_git_env(extra={"GIT_NO_LAZY_FETCH": "1"}),
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def git_stdout_bytes(cwd: Path, command: Sequence[str]) -> bytes | None:
+    completed = git_bytes(cwd, command)
+    if completed is None or completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
 def git(cwd: Path, command: list[str]) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
@@ -185,18 +208,50 @@ def _list_tree_entries(
 def list_worktree_files(root: Path) -> list[str] | None:
     """List tracked and non-ignored untracked worktree paths relative to ``root``."""
     root_real = Path(root).resolve()
-    inside = git_stdout(
-        root_real, [*_SNAPSHOT_GIT, "rev-parse", "--is-inside-work-tree"]
-    )
-    if inside is None or inside.strip() != "true":
+    if not root_real.is_dir():
         return None
-    output = git_stdout(
-        root_real,
-        [*_SNAPSHOT_GIT, "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-    )
-    if output is None:
+    env = clean_git_env(extra={"GIT_NO_LAZY_FETCH": "1"})
+    try:
+        inside = subprocess.run(
+            [*_SNAPSHOT_GIT, "rev-parse", "--is-inside-work-tree"],
+            cwd=root_real,
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except FileNotFoundError:
         return None
-    return sorted(set(filter(None, output.split("\0"))))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Cannot inspect Git worktree in {root_real}: {exc}") from exc
+    if inside.returncode != 0:
+        detail = inside.stderr.decode("utf-8", errors="replace").strip()
+        if "not a git repository" in detail.lower():
+            return None
+        raise ValueError(
+            f"Cannot inspect Git worktree in {root_real}: git rev-parse exited {inside.returncode}"
+            + (f" ({detail})" if detail else "")
+        )
+    if inside.stdout.strip() != b"true":
+        return None
+    try:
+        listed = subprocess.run(
+            [*_SNAPSHOT_GIT, "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            cwd=root_real,
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Cannot list Git worktree files in {root_real}: {exc}") from exc
+    if listed.returncode != 0:
+        detail = listed.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(
+            f"Cannot list Git worktree files in {root_real}: git ls-files exited {listed.returncode}"
+            + (f" ({detail})" if detail else "")
+        )
+    return sorted({os.fsdecode(raw) for raw in listed.stdout.split(b"\0") if raw})
 
 
 def tree_entries_map(

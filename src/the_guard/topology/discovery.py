@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -57,48 +57,70 @@ LANGUAGES = {
 }
 
 
-def _is_ignored_dir(name: str) -> bool:
+_BINARY_SNIFF_BYTES = 8192
+
+
+def is_ignored_dir(name: str) -> bool:
     return name in IGNORED or name.endswith((".egg-info", ".dist-info"))
+
+
+def is_text_content(text: str | None) -> bool:
+    return text is not None and "\x00" not in text
+
+
+def is_text_file(path: Path) -> bool:
+    """Classify text vs binary via bounded 8 KiB streaming NUL checks."""
+    with path.open("rb") as handle:
+        while chunk := handle.read(_BINARY_SNIFF_BYTES):
+            if b"\x00" in chunk:
+                return False
+    return True
+
+
+def visible_worktree_files(root: Path, rel_paths: Iterable[str]) -> Iterator[Path]:
+    """Filter repository-relative paths by IGNORED directories, symlink isolation, and file presence."""
+    root = Path(root).resolve()
+    dir_safe: dict[tuple[str, ...], bool] = {(): True}
+    for rel in rel_paths:
+        parts = PurePosixPath(rel).parts
+        parent_parts = parts[:-1]
+        if any(is_ignored_dir(part) for part in parent_parts):
+            continue
+        safe = dir_safe.get(parent_parts)
+        if safe is None:
+            safe = True
+            current = root
+            prefix: list[str] = []
+            for part in parent_parts:
+                prefix.append(part)
+                key = tuple(prefix)
+                current = current / part
+                cached = dir_safe.get(key)
+                if cached is None:
+                    cached = not current.is_symlink()
+                    dir_safe[key] = cached
+                if not cached:
+                    safe = False
+                    break
+            dir_safe[parent_parts] = safe
+        if not safe:
+            continue
+        path = root / Path(*parts)
+        if not path.is_symlink() and path.is_file():
+            yield path
 
 
 def source_files(root: Path) -> Iterator[Path]:
     root = Path(root).resolve()
     worktree_files = list_worktree_files(root)
     if worktree_files is not None:
-        dir_safe: dict[tuple[str, ...], bool] = {(): True}
-        for rel in worktree_files:
-            parts = PurePosixPath(rel).parts
-            parent_parts = parts[:-1]
-            if any(_is_ignored_dir(part) for part in parent_parts):
-                continue
-            safe = dir_safe.get(parent_parts)
-            if safe is None:
-                safe = True
-                current = root
-                prefix: list[str] = []
-                for part in parent_parts:
-                    prefix.append(part)
-                    key = tuple(prefix)
-                    current = current / part
-                    cached = dir_safe.get(key)
-                    if cached is None:
-                        cached = not current.is_symlink()
-                        dir_safe[key] = cached
-                    if not cached:
-                        safe = False
-                        break
-                dir_safe[parent_parts] = safe
-            if not safe:
-                continue
-            path = root / Path(*parts)
-            if not path.is_symlink() and path.is_file():
-                yield path
+        yield from visible_worktree_files(root, worktree_files)
         return
     for directory, dirs, files in os.walk(root):
         dirs[:] = sorted(
             d
             for d in dirs
-            if not _is_ignored_dir(d)
+            if not is_ignored_dir(d)
             and not (Path(directory) / d).is_symlink()
         )
         for name in sorted(files):
@@ -131,30 +153,23 @@ def candidate_module_for_path(
     return None
 
 
-def discover_topology(
-    root: Path, config: GuardConfig | None = None
-) -> dict[str, list[dict[str, Any]]]:
-    # Declared owners anchor inventory; only uncovered production source proposes new owners.
-    root = Path(root).resolve()
-    config = config or load_config(root)
-    files = [
-        p
-        for p in source_files(root)
-        if not is_excluded_topology_path(p.relative_to(root).as_posix())
-    ]
+def discover_module_candidates(
+    root: Path, config: GuardConfig, text_files: Sequence[str]
+) -> set[str]:
+    """Derive declared and uncovered production module candidates from filtered text paths."""
     declarations = {m["path"]: m for m in config.topology.get("modules", [])}
     declared = list(declarations)
     retired = {path for path, module in declarations.items() if module.get("retired", False)}
     rooted_candidates = set()
     fallback_candidates = set()
-    for path in files:
-        rel = path.relative_to(root)
+    for rel in text_files:
         if (
-            path.suffix not in LANGUAGES
-            or owner_module(rel.as_posix(), declared) is not None
+            is_excluded_topology_path(rel)
+            or PurePosixPath(rel).suffix not in LANGUAGES
+            or owner_module(rel, declared) is not None
         ):
             continue
-        candidate = candidate_module_for_path(rel.as_posix(), config.module_doc_roots)
+        candidate = candidate_module_for_path(rel, config.module_doc_roots)
         if candidate is not None:
             (rooted_candidates if "/" in candidate else fallback_candidates).add(
                 candidate
@@ -164,15 +179,39 @@ def discover_topology(
     )
     candidates.update(path for path in declared if (root / path).exists())
     candidates.update(retired)
+    return candidates
+
+
+def discover_topology(
+    root: Path, config: GuardConfig | None = None
+) -> dict[str, list[dict[str, Any]]]:
+    # Declared owners anchor inventory; only uncovered production source proposes new owners.
+    root = Path(root).resolve()
+    config = config or load_config(root)
+    inventory_files = list(source_files(root))
+    inventory_rel = {p.relative_to(root).as_posix() for p in inventory_files}
+    source_text_files = [
+        p
+        for p in inventory_files
+        if not is_excluded_topology_path(p.relative_to(root).as_posix())
+        and p.suffix in LANGUAGES
+        and is_text_file(p)
+    ]
+    declarations = {m["path"]: m for m in config.topology.get("modules", [])}
+    retired = {path for path, module in declarations.items() if module.get("retired", False)}
+    candidates = discover_module_candidates(
+        root, config, [p.relative_to(root).as_posix() for p in source_text_files]
+    )
+    sorted_candidates = sorted(candidates)
     modules = []
-    for directory in sorted(candidates):
+    for directory in sorted_candidates:
         if directory in retired:
             modules.append(dict(declarations[directory]))
             continue
         owned = [
             p
-            for p in files
-            if owner_module(p.relative_to(root).as_posix(), sorted(candidates))
+            for p in source_text_files
+            if owner_module(p.relative_to(root).as_posix(), sorted_candidates)
             == directory
         ]
         imports = set()
@@ -184,7 +223,7 @@ def discover_topology(
                 relative, path.read_text(errors="replace"), config.module_doc_roots
             ):
                 target = resolve_target_module(
-                    relative, spec, sorted(candidates), config.module_doc_roots
+                    relative, spec, sorted_candidates, config.module_doc_roots
                 )
                 if target:
                     imports.add(target)
@@ -197,8 +236,7 @@ def discover_topology(
                 "boundary_docs": [
                     f"{directory}/{name}"
                     for name in ("AGENTS.md", "CLAUDE.md", "README.md")
-                    if (root / directory).is_dir()
-                    and (root / directory / name).is_file()
+                    if f"{directory}/{name}" in inventory_rel
                 ],
                 "dependencies": sorted(imports),
             }
