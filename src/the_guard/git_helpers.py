@@ -193,14 +193,17 @@ def _list_tree_entries(
         command.extend(("-r", "-t", revision))
     else:
         command.extend(("-t", revision, "--", *(f":(literal){path}" for path in sorted(candidates))))
-    output = git_stdout(root, command)
+    output = git_stdout_bytes(root, command)
     if output is None:
         raise ValueError(f"Cannot inspect tree entries at {revision}")
     entries = {}
-    for record in output.split("\0"):
-        metadata, separator, path = record.partition("\t")
-        if separator and (candidates is None or path in candidates):
-            mode, _, oid = metadata.split()
+    for record in output.split(b"\0"):
+        metadata, separator, raw_path = record.partition(b"\t")
+        if not separator:
+            continue
+        path = os.fsdecode(raw_path)
+        if candidates is None or path in candidates:
+            mode, _, oid = metadata.decode("ascii").split()
             entries[path] = (mode, oid)
     return entries
 
@@ -210,7 +213,9 @@ def list_worktree_files(root: Path) -> list[str] | None:
     root_real = Path(root).resolve()
     if not root_real.is_dir():
         return None
-    env = clean_git_env(extra={"GIT_NO_LAZY_FETCH": "1"})
+    env = clean_git_env(
+        extra={"GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C", "LANGUAGE": "C"}
+    )
     try:
         inside = subprocess.run(
             [*_SNAPSHOT_GIT, "rev-parse", "--is-inside-work-tree"],
@@ -650,12 +655,12 @@ class BaseFileReader:
         ]
         if current is not None:
             command.append(current)
-        output = git_stdout(cwd, command)
+        output = git_stdout_bytes(cwd, command)
         if output is None:
             return None
         if not output:
             return {}
-        fields = output.rstrip("\0").split("\0")
+        fields = [os.fsdecode(field) for field in output.rstrip(b"\0").split(b"\0")]
         renames: dict[str, str] = {}
         for offset in range(0, len(fields), 3):
             entry = fields[offset : offset + 3]
@@ -749,7 +754,7 @@ def changed_files(
         outputs.append(result.stdout)
     return sorted(
         {
-            path.decode("utf-8")
+            os.fsdecode(path)
             for output in outputs
             for path in output.split(b"\0")
             if path

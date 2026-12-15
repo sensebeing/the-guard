@@ -198,10 +198,12 @@ def _snapshot_paths(
     """Inventory snapshot paths, or only blob paths when files_only is set."""
     if paths is not None and not paths:
         return set()
-    output = git_stdout(
+    output = git_stdout_bytes(
         root,
         [
             "git",
+            "-c",
+            "core.fsmonitor=false",
             "ls-tree",
             *(["-r"] if recursive else []),
             "-z",
@@ -213,9 +215,10 @@ def _snapshot_paths(
     if output is None:
         raise ValueError(f"Cannot inspect module paths at {revision}")
     result = set()
-    for entry in output.split("\0"):
-        metadata, separator, path = entry.partition("\t")
-        if separator and (not files_only or metadata.split()[1:2] == ["blob"]):
+    for entry in output.split(b"\0"):
+        metadata, separator, raw_path = entry.partition(b"\t")
+        if separator and (not files_only or metadata.split()[1:2] == [b"blob"]):
+            path = os.fsdecode(raw_path)
             result.add(path)
             if paths is not None and not recursive and not files_only:
                 # With nested pathspecs, ls-tree can emit children in place of a tree.

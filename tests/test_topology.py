@@ -2117,6 +2117,69 @@ import '../orca-workspace/index.ts';
         rels = {p.relative_to(root_real).as_posix() for p in source_files(self.root)}
         self.assertIn("packages/a/has\rcr.py", rels)
 
+        # Non-Git fallback works even under a non-English caller locale because the probe pins LC_ALL=C.
+        probe_envs: list[dict[str, str]] = []
+
+        def capturing_run(args, *rest, **kwargs):
+            if "rev-parse" in args:
+                probe_envs.append(dict(kwargs.get("env") or {}))
+            return real_run(args, *rest, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as non_git_tmp,
+            patch.dict(
+                os.environ,
+                {"LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8", "LANGUAGE": "zh_CN:de"},
+            ),
+            patch("subprocess.run", side_effect=capturing_run),
+        ):
+            non_git = Path(non_git_tmp).resolve()
+            (non_git / "pkg").mkdir()
+            (non_git / "pkg/main.py").write_text("x = 1\n")
+            self.assertIsNone(list_worktree_files(non_git))
+            self.assertEqual(
+                {p.relative_to(non_git).as_posix() for p in source_files(non_git)},
+                {"pkg/main.py"},
+            )
+        self.assertTrue(probe_envs)
+        self.assertTrue(
+            all(env.get("LC_ALL") == "C" and env.get("LANGUAGE") == "C" for env in probe_envs)
+        )
+
+    def test_contract_drift_detects_stale_dependency_when_deleting_cr_named_source(self):
+        self.config(
+            {
+                "enforce_module_dependencies": True,
+                "modules": [
+                    {"path": "packages/a", "dependencies": ["packages/b"]},
+                    {"path": "packages/b", "dependencies": []},
+                ],
+            }
+        )
+        cr_source = "packages/a/use\rdep.py"
+        self.write(cr_source, "from packages.b.api import value\n")
+        self.write("packages/a/keep.py", "keep = 1\n")
+        self.write("packages/b/api.py", "value = 1\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "baseline with carriage-return importing file")
+        base = self.git("rev-parse", "HEAD")
+
+        # Deleting the last importing CR-named file reports stale dependency in both worktree and snapshot modes.
+        (self.root / cr_source).unlink()
+        expected = [
+            "Stale dependency 'packages/a' -> 'packages/b'; remove the unused declared dependency."
+        ]
+        self.assertEqual(
+            [f.message for f in check_contract_drift(self.root, [], base=base)],
+            expected,
+        )
+        self.git("add", "-A")
+        self.git("commit", "-m", "delete carriage-return importing file")
+        self.assertEqual(
+            [f.message for f in check_contract_drift(self.root, [], base=base, revision="HEAD")],
+            expected,
+        )
+
     def test_contract_drift_excludes_staged_removal_with_ignored_local_copy(self):
         topology = {
             "enforce_module_dependencies": True,

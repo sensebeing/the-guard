@@ -72,7 +72,7 @@ from the_guard.review.runner import (
     _summarize_stream_line,
 )
 from the_guard.config import load_config, GuardConfig
-from the_guard.git_helpers import GIT_REPO_ENV_VARS, git_stdout
+from the_guard.git_helpers import GIT_REPO_ENV_VARS, git_stdout_bytes
 from the_guard.review.documents import (
     _SnapshotDocuments,
     boundary_document_paths,
@@ -427,7 +427,7 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             )
             self.assertFalse({path for path, _ in reads} & set(stable[1:]))
 
-            with patch("the_guard.git_helpers.git_stdout", wraps=git_stdout) as tree:
+            with patch("the_guard.git_helpers.git_stdout_bytes", wraps=git_stdout_bytes) as tree:
                 self.assertEqual(existing_document_paths(repo, stable, target), set(stable))
             tree_calls = [call.args[1] for call in tree.call_args_list]
             self.assertEqual(tree_calls, [["git", "-c", "core.fsmonitor=false", "ls-tree", "-z", "-r", "-t", target]])
