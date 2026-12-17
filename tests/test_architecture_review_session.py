@@ -6618,3 +6618,143 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 unrestricted_remove_plan.contract_change_details,
                 ("review_selector:rule_scope_globs", "applicable_rules_changed:guard.tool-only"),
             )
+
+    def test_module_symlink_retarget_to_existing_reviewable_doc_with_unrelated_scope_glob_change(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            (repo / "docs/standards/rules/tool-only.md").write_text(
+                "---\n"
+                "id: guard.tool-only\n"
+                "title: Tool Only\n"
+                "manifest: AGENTS.md#engineering-quality-policy\n"
+                "---\n\n# Tool Only\nApplies to tool scope.\n",
+                encoding="utf-8",
+            )
+            agents_path = repo / "AGENTS.md"
+            agents_path.write_text(
+                agents_path.read_text(encoding="utf-8").replace(
+                    "\n```\n<!-- the-guard-policy:end -->",
+                    "\n  - id: guard.tool-only\n"
+                    "    severity: block\n"
+                    "    scope: [tool]\n"
+                    "    summary: Applies to tool scope.\n"
+                    "    details: docs/standards/rules/tool-only.md\n"
+                    "    checker: review\n"
+                    "```\n<!-- the-guard-policy:end -->",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs/shared.md").write_text("# Shared\nBaseline.\n", encoding="utf-8")
+            (repo / "docs/other.md").write_text("# Other\nBaseline.\n", encoding="utf-8")
+            (repo / "services/orders-app").mkdir(parents=True, exist_ok=True)
+            (repo / "services/orders-app/run.py").write_text("RUN = 0\n", encoding="utf-8")
+            (repo / "services/orders-app/CLAUDE.md").symlink_to("../../docs/other.md")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["modules"].append({
+                "path": "services/orders-app",
+                "layer": "service",
+                "role": "Orders application",
+                "languages": ["Python"],
+                "dependencies": [],
+                "boundary_docs": ["services/orders-app/CLAUDE.md"],
+            })
+            cfg.setdefault("review", {})["extra_reviewable_paths"] = ["docs/shared.md"]
+            cfg["review"]["rule_scope_globs"] = {"tool": ["services/*-app"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add orders-app symlinked CLAUDE.md and extra_reviewable_paths docs/shared.md")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "docs/shared.md").write_text("# Shared\nEdited on branch.\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "edit already-reviewable docs/shared.md")
+
+            ro_env = {**env, "FAIL_IF_INVOKED": "1"}
+            warm_add = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((warm_add.verdict, warm_add.mode), ("GO", "full"))
+            prior_add_session = load_review_session(repo)
+            assert prior_add_session is not None
+
+            # 1) Adding unrelated scripts/** glob alongside services/*-app while upstream retargets
+            # services/orders-app/CLAUDE.md -> docs/shared.md must NOT blame .guard/config.json or rule_scope_globs.
+            _git(repo, "switch", "main")
+            (repo / "services/orders-app/CLAUDE.md").unlink()
+            (repo / "services/orders-app/CLAUDE.md").symlink_to("../../docs/shared.md")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"] = {"tool": ["services/*-app", "scripts/**"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "retarget orders-app CLAUDE.md to docs/shared.md and add scripts/** glob")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            add_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((add_plan.mode, add_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertNotIn(".guard/config.json", add_plan.contract_change_causes)
+            self.assertNotIn("review_selector:rule_scope_globs", add_plan.contract_change_details)
+            self.assertEqual(add_plan.contract_change_causes, ("docs/shared.md",))
+            self.assertEqual(add_plan.contract_change_details, ("applicable_rules_changed:guard.tool-only",))
+
+            add_scope = collect_review_scope(repo)
+            add_cfg = load_config(repo, revision=add_scope.head_sha)
+            add_pol = load_policy(repo, revision=add_scope.head_sha, config=add_cfg)
+            add_engine_inv = _evaluate_session_contract_invalidation(
+                repo,
+                add_scope,
+                add_cfg,
+                add_pol,
+                prior_add_session,
+                session_contract_digest=prior_add_session.session_contract_digest,
+                receipt_contract_changed=True,
+            )
+            self.assertNotIn(".guard/config.json", add_engine_inv.causes)
+            self.assertNotIn("review_selector:rule_scope_globs", add_engine_inv.details)
+            self.assertEqual(add_engine_inv.causes, ("docs/shared.md",))
+            self.assertEqual(add_engine_inv.details, ("applicable_rules_changed:guard.tool-only",))
+
+            # 2) Mirror: removing unrelated scripts/** glob while upstream retargets
+            # services/orders-app/CLAUDE.md back to docs/other.md must NOT blame .guard/config.json or rule_scope_globs.
+            warm_remove = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((warm_remove.verdict, warm_remove.mode), ("GO", "full"))
+            prior_remove_session = load_review_session(repo)
+            assert prior_remove_session is not None
+
+            _git(repo, "switch", "main")
+            (repo / "services/orders-app/CLAUDE.md").unlink()
+            (repo / "services/orders-app/CLAUDE.md").symlink_to("../../docs/other.md")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"] = {"tool": ["services/*-app"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "retarget orders-app CLAUDE.md back to docs/other.md and remove scripts/** glob")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            remove_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((remove_plan.mode, remove_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertNotIn(".guard/config.json", remove_plan.contract_change_causes)
+            self.assertNotIn("review_selector:rule_scope_globs", remove_plan.contract_change_details)
+            self.assertEqual(remove_plan.contract_change_causes, ("docs/shared.md",))
+            self.assertEqual(remove_plan.contract_change_details, ("applicable_rules_changed:guard.tool-only",))
+
+            remove_scope = collect_review_scope(repo)
+            remove_cfg = load_config(repo, revision=remove_scope.head_sha)
+            remove_pol = load_policy(repo, revision=remove_scope.head_sha, config=remove_cfg)
+            remove_engine_inv = _evaluate_session_contract_invalidation(
+                repo,
+                remove_scope,
+                remove_cfg,
+                remove_pol,
+                prior_remove_session,
+                session_contract_digest=prior_remove_session.session_contract_digest,
+                receipt_contract_changed=True,
+            )
+            self.assertNotIn(".guard/config.json", remove_engine_inv.causes)
+            self.assertNotIn("review_selector:rule_scope_globs", remove_engine_inv.details)
+            self.assertEqual(remove_engine_inv.causes, ("docs/shared.md",))
+            self.assertEqual(remove_engine_inv.details, ("applicable_rules_changed:guard.tool-only",))

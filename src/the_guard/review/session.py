@@ -719,6 +719,7 @@ def diagnose_applicable_rule_transition(
     other_touched = set(prior_touched if added else curr_touched)
     active_sorted_touched = tuple(sorted(active_touched))
     active_module_files = (curr_module_files if added else prior_module_files) or {}
+    other_module_files = (prior_module_files if added else curr_module_files) or {}
 
     active_reviewable = set(active_scope.reviewable_files)
     other_reviewable = set(other_scope.reviewable_files)
@@ -804,11 +805,13 @@ def diagnose_applicable_rule_transition(
             if tag_ev.unrestricted:
                 ev_reviewable = active_scope.reviewable_files
                 ev_touched = active_sorted_touched
+                direct_ev_files: set[str] = set()
                 direct_ev_modules: set[str] = set()
             else:
-                ev_file_set = {
+                direct_ev_files = {
                     path for path in tag_ev.file_paths if path in active_reviewable
                 }
+                ev_file_set = set(direct_ev_files)
                 direct_ev_modules = set(tag_ev.module_paths) | {
                     path for path in tag_ev.file_paths if path in active_touched
                 }
@@ -849,19 +852,30 @@ def diagnose_applicable_rule_transition(
                         if module_path not in diff_touched
                     }
                     existing_ev_file_set = {
-                        path for path in ev_reviewable if path not in diff_reviewable
+                        path for path in direct_ev_files if path not in diff_reviewable
                     }
                     for module_path in existing_direct_modules:
+                        active_files = active_module_files.get(module_path, ())
+                        owned_files = (
+                            set(active_files).intersection(
+                                other_module_files.get(module_path, ())
+                            )
+                            if other_module_files
+                            else active_files
+                        )
                         existing_ev_file_set.update(
-                            path
-                            for path in active_module_files.get(module_path, ())
-                            if path not in diff_reviewable
+                            path for path in owned_files if path not in diff_reviewable
                         )
                     existing_ev_module_set = set(existing_direct_modules)
                     if existing_ev_file_set:
                         for module_path, mod_files in active_module_files.items():
+                            other_files = (
+                                other_module_files.get(module_path, ())
+                                if other_module_files
+                                else mod_files
+                            )
                             if module_path not in diff_touched and existing_ev_file_set.intersection(
-                                mod_files
+                                other_files
                             ):
                                 existing_ev_module_set.add(module_path)
                     existing_ev_files = tuple(sorted(existing_ev_file_set))
