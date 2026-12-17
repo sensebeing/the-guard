@@ -16,8 +16,9 @@ import sys
 import tempfile
 from unittest import mock
 
+from the_guard import cli as root_cli
 from the_guard.review import ReviewPlan, plan_architecture_review
-from the_guard.review.cli import main as review_main
+from the_guard.review.cli import main as review_main, should_update_after_review
 from the_guard.review.engine import (
     build_review_prompt,
     collect_incremental_scope,
@@ -4970,3 +4971,45 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertEqual(static_payload["provider"], "static")
             self.assertTrue(static_payload["static_findings"])
             self.assertEqual(snapshot_state(), before)
+
+    def test_root_cli_review_plan_never_triggers_background_auto_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo, _ = self._init_repo(tmp)
+            env, _ = self._make_fake_claude_env(tmp)
+            (repo / "services/a").mkdir(parents=True)
+            (repo / "services/a/main.py").write_text("value = 1\n", encoding="utf-8")
+            _git(repo, "add", "services/a/main.py")
+            _git(repo, "commit", "-m", "code change for root cli plan")
+
+            self.assertTrue(should_update_after_review([], 0))
+            self.assertTrue(should_update_after_review(["run"], 0))
+            self.assertTrue(should_update_after_review(["check-push", "--json"], 2))
+            self.assertFalse(should_update_after_review(["--plan"], 0))
+            self.assertFalse(should_update_after_review(["run", "--plan"], 0))
+            self.assertFalse(should_update_after_review(["--json", "--plan"], 0))
+            self.assertFalse(should_update_after_review(["--base", "origin/main", "--plan"], 0))
+
+            for argv in (
+                ["review", "--plan", "--repo-root", str(repo), "--json"],
+                ["review", "run", "--repo-root", str(repo), "--plan", "--json"],
+                ["review", "--json", "--repo-root", str(repo), "--plan"],
+                ["review", "--base", "origin/main", "--repo-root", str(repo), "--plan", "--json"],
+            ):
+                with self.subTest(argv=argv):
+                    out, err = StringIO(), StringIO()
+                    with (
+                        mock.patch.dict(os.environ, {**env, "FAIL_IF_INVOKED": "1"}, clear=True),
+                        mock.patch.object(root_cli, "maybe_delegate_to_checkout", return_value=None),
+                        mock.patch.object(root_cli, "maybe_trigger_background_auto_update") as root_auto,
+                        mock.patch("the_guard.review.cli.maybe_trigger_background_auto_update") as review_auto,
+                        redirect_stdout(out),
+                        redirect_stderr(err),
+                    ):
+                        code = root_cli.main(argv)
+                    self.assertEqual(code, 0, msg=err.getvalue())
+                    payload = json.loads(out.getvalue())
+                    self.assertEqual(payload["mode"], "full")
+                    self.assertEqual(payload["full_review_reason"], "no_prior_session")
+                    root_auto.assert_not_called()
+                    review_auto.assert_not_called()

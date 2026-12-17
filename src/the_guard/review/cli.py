@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from dataclasses import asdict
 
@@ -43,12 +46,69 @@ def _parse_provider_model(value: str) -> tuple[str, dict[str, str]]:
     return provider, {"model": model, **({"effort": effort} if effort else {})}
 
 
-def should_update_after_review(command: str, exit_code: int | None) -> bool:
-    return (
-        exit_code in {0, 2}
-        and command != "--plan"
-        and (not command or command.startswith("-") or command in {"run", "check-push"})
-    )
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="guard review")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "check-push", "probe", "publish-github"):
+        p = sub.add_parser(name)
+        p.add_argument("--repo-root", default=".")
+        p.add_argument("--main-branch", "--base", dest="main_branch", default=None)
+        if name == "check-push":
+            p.add_argument("--head", default="HEAD", help="Commit or ref to verify (default: HEAD)")
+        if name in ("run", "check-push", "publish-github"):
+            p.add_argument("--json", action="store_true")
+        if name in ("run", "probe"):
+            p.add_argument("--reprobe", action="store_true")
+        if name == "publish-github":
+            p.add_argument("--pr", required=True)
+            p.add_argument("--input-json", default=None)
+            p.add_argument("--dry-run", action="store_true")
+            p.add_argument(
+                "--github-publish-mode",
+                choices=list(GITHUB_PUBLISH_MODES),
+                default=None,
+            )
+        if name == "run":
+            p.add_argument("--provider", choices=PROVIDERS)
+            p.add_argument("--force", action="store_true")
+            p.add_argument(
+                "--plan",
+                action="store_true",
+                help="Inspect the review execution plan without invoking a reviewer or writing state",
+            )
+            p.add_argument("--note", "--rebuttal", default="")
+            p.add_argument("--github-pr", default=None, help="Publish attributable review to GitHub PR (owner/repo#number or URL)")
+            p.add_argument("--github-dry-run", action="store_true")
+            p.add_argument(
+                "--github-publish-mode",
+                choices=list(GITHUB_PUBLISH_MODES),
+                default=None,
+            )
+        if name == "probe":
+            p.add_argument("--priority-order", type=_parse_priority_order)
+            p.add_argument(
+                "--provider-model", type=_parse_provider_model, action="append"
+            )
+    return parser
+
+
+def _normalize_argv(values: Sequence[str]) -> list[str]:
+    tokens = list(values)
+    return tokens if tokens and not tokens[0].startswith("-") else ["run", *tokens]
+
+
+def should_update_after_review(
+    argv: Sequence[str] | str, exit_code: int | None
+) -> bool:
+    if exit_code not in {0, 2}:
+        return False
+    tokens = [argv] if isinstance(argv, str) else list(argv)
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            args = _build_parser().parse_args(_normalize_argv(tokens))
+    except SystemExit:
+        return False
+    return args.command in {"run", "check-push"} and not getattr(args, "plan", False)
 
 
 def _format_review_plan(plan: ReviewPlan) -> str:
@@ -132,49 +192,7 @@ def _emit_check_push_json(
 
 def main(argv: list[str] | None = None, *, _from_root_cli: bool = False) -> int:
     values = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(prog="guard review")
-    sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "check-push", "probe", "publish-github"):
-        p = sub.add_parser(name)
-        p.add_argument("--repo-root", default=".")
-        p.add_argument("--main-branch", "--base", dest="main_branch", default=None)
-        if name == "check-push":
-            p.add_argument("--head", default="HEAD", help="Commit or ref to verify (default: HEAD)")
-        if name in ("run", "check-push", "publish-github"):
-            p.add_argument("--json", action="store_true")
-        if name in ("run", "probe"):
-            p.add_argument("--reprobe", action="store_true")
-        if name == "publish-github":
-            p.add_argument("--pr", required=True)
-            p.add_argument("--input-json", default=None)
-            p.add_argument("--dry-run", action="store_true")
-            p.add_argument(
-                "--github-publish-mode",
-                choices=list(GITHUB_PUBLISH_MODES),
-                default=None,
-            )
-        if name == "run":
-            p.add_argument("--provider", choices=PROVIDERS)
-            p.add_argument("--force", action="store_true")
-            p.add_argument(
-                "--plan",
-                action="store_true",
-                help="Inspect the review execution plan without invoking a reviewer or writing state",
-            )
-            p.add_argument("--note", "--rebuttal", default="")
-            p.add_argument("--github-pr", default=None, help="Publish attributable review to GitHub PR (owner/repo#number or URL)")
-            p.add_argument("--github-dry-run", action="store_true")
-            p.add_argument(
-                "--github-publish-mode",
-                choices=list(GITHUB_PUBLISH_MODES),
-                default=None,
-            )
-        if name == "probe":
-            p.add_argument("--priority-order", type=_parse_priority_order)
-            p.add_argument(
-                "--provider-model", type=_parse_provider_model, action="append"
-            )
-    args = parser.parse_args(values if values and not values[0].startswith("-") else ["run", *values])
+    args = _build_parser().parse_args(_normalize_argv(values))
     root = Path(args.repo_root).resolve()
     if not _from_root_cli:
         delegated = maybe_delegate_to_checkout(["review", *values], active_repo_root=root)
@@ -185,11 +203,7 @@ def main(argv: list[str] | None = None, *, _from_root_cli: bool = False) -> int:
         exit_code = _run_review(args, root)
         return exit_code
     finally:
-        if (
-            not _from_root_cli
-            and not getattr(args, "plan", False)
-            and should_update_after_review(args.command, exit_code)
-        ):
+        if not _from_root_cli and should_update_after_review(values, exit_code):
             maybe_trigger_background_auto_update(active_repo_root=root)
 
 

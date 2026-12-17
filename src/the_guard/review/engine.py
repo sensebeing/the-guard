@@ -18,7 +18,6 @@ from ..git_helpers import clean_git_env
 from ..policy import Policy, load_policy
 from .contract import ReviewOutput, ReviewScope, validate_review_output
 from .documents import (
-    architecture_blueprint_paths,
     effective_task_blueprint_paths,
     merge_task_blueprint_anchors,
     resolve_scope_modules,
@@ -69,7 +68,6 @@ from .session import (
     ReviewRunLogger,
     ReviewSessionState,
     SessionContractInvalidation,
-    _snapshot_document_bodies,
     applicable_policy_rules,
     compute_session_contract_digest,
     diagnose_session_root_contract_invalidation,
@@ -349,75 +347,12 @@ def _evaluate_session_contract_invalidation(
 
 def _prompt_context_invalidation(
     exc: _PriorModuleContextUnavailable,
-    *,
-    repo_root: Path,
-    scope: ReviewScope,
-    prior_session: ReviewSessionState,
-    config: GuardConfig,
-    policy: Policy,
 ) -> SessionContractInvalidation:
     message = str(exc).strip() or "unavailable"
-    detail = f"prompt_context:{message}"
-    causes: list[str] = []
-
-    def _add_cause(path: str) -> None:
-        if path and path not in causes:
-            causes.append(path)
-
-    for rule in policy.rules:
-        if rule.id in message:
-            _add_cause(rule.details)
-
-    if not causes and message in {
-        "Boundary declaration changes exceed the document budget",
-        "Module role changes exceed the document budget",
-    }:
-        _add_cause(".guard/config.json")
-    elif not causes and message == "Policy rule changes exceed the document budget":
-        try:
-            prior_scope, prior_config = previous_review_scope(repo_root, prior_session)
-            prior_policy = load_policy(
-                repo_root, revision=prior_session.context_head_sha, config=prior_config
-            )
-            prior_touched, _, _ = resolve_scope_modules(
-                repo_root, prior_scope, prior_config, revision=prior_session.context_head_sha
-            )
-            touched, _, _ = resolve_scope_modules(
-                repo_root, scope, config, revision=scope.head_sha
-            )
-            prior_by_id = {
-                rule.id: rule
-                for rule in applicable_policy_rules(
-                    prior_policy, prior_scope, prior_config, prior_touched,
-                    repo_root=repo_root, revision=prior_session.context_head_sha,
-                )
-            }
-            for rule in applicable_policy_rules(
-                policy, scope, config, touched,
-                repo_root=repo_root, revision=scope.head_sha,
-            ):
-                prior_rule = prior_by_id.get(rule.id)
-                if prior_rule is None or prior_rule.detail_body != rule.detail_body:
-                    _add_cause(rule.details)
-        except (OSError, RuntimeError, ValueError, CalledProcessError):
-            pass
-    elif not causes and message == "Architecture blueprint changes exceed the document budget":
-        try:
-            _, prior_config = previous_review_scope(repo_root, prior_session)
-            blueprints = architecture_blueprint_paths(prior_config) | architecture_blueprint_paths(config)
-            prior_bodies = _snapshot_document_bodies(
-                repo_root, blueprints, prior_session.context_head_sha
-            )
-            curr_bodies = _snapshot_document_bodies(repo_root, blueprints, scope.head_sha)
-            for path in sorted(blueprints):
-                if prior_bodies.get(path) != curr_bodies.get(path):
-                    _add_cause(path)
-        except (OSError, RuntimeError, ValueError, CalledProcessError):
-            pass
-
+    causes = tuple(exc.causes[:5]) if exc.causes else ("prompt_context",)
     return SessionContractInvalidation(
-        causes=tuple(causes[:5]) if causes else ("prompt_context",),
-        details=(detail,),
+        causes=causes,
+        details=(f"prompt_context:{message}",),
     )
 
 
@@ -620,14 +555,7 @@ def _prepare_review_execution(
             )
         except _PriorModuleContextUnavailable as exc:
             if not force and not change_causes:
-                prompt_invalidation = _prompt_context_invalidation(
-                    exc,
-                    repo_root=repo_root,
-                    scope=scope,
-                    prior_session=prior_session,
-                    config=contract_config,
-                    policy=policy,
-                )
+                prompt_invalidation = _prompt_context_invalidation(exc)
                 change_causes = prompt_invalidation.causes
                 change_details = prompt_invalidation.details
             prior_session = None

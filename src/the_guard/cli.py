@@ -192,9 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         if command in {"review", "check-push", "probe"}:
             sub_values = values[1:] if command == "review" else values
             code = review_main(sub_values, _from_root_cli=True)
-            should_trigger_auto_update = should_update_after_review(
-                sub_values[0] if sub_values else "", code
-            )
+            should_trigger_auto_update = should_update_after_review(sub_values, code)
             return code
         parser = build_parser()
         args = parser.parse_args(values)
