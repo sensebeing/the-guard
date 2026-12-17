@@ -77,6 +77,7 @@ from .session import (
     diagnose_session_root_contract_invalidation,
     evaluate_session_config_invalidation,
     is_valid_codex_home_key,
+    record_reviewability_invalidation,
 )
 
 
@@ -218,11 +219,21 @@ def _evaluate_session_contract_invalidation(
             prior_policy = load_policy(
                 repo_root, revision=prior_head, config=prior_config
             )
+            prior_module_files: dict[str, set[str]] = {}
+            curr_module_files: dict[str, set[str]] = {}
             prior_touched, _, _ = resolve_scope_modules(
-                repo_root, prior_scope, prior_config, revision=prior_head
+                repo_root,
+                prior_scope,
+                prior_config,
+                revision=prior_head,
+                module_files=prior_module_files,
             )
             touched, _, _ = resolve_scope_modules(
-                repo_root, scope, config, revision=scope.head_sha
+                repo_root,
+                scope,
+                config,
+                revision=scope.head_sha,
+                module_files=curr_module_files,
             )
         except (OSError, RuntimeError, ValueError, CalledProcessError):
             return SessionContractInvalidation(
@@ -239,6 +250,8 @@ def _evaluate_session_contract_invalidation(
             config,
             policy,
             touched,
+            prior_module_files=prior_module_files,
+            curr_module_files=curr_module_files,
         )
 
     if not receipt_contract_changed:
@@ -255,11 +268,21 @@ def _evaluate_session_contract_invalidation(
         curr_base_config = load_config(
             repo_root, revision=scope.merge_base, allow_historical=True
         )
+        prior_module_files = {}
+        curr_module_files = {}
         prior_touched, prior_upstream, prior_downstream = resolve_scope_modules(
-            repo_root, prior_scope, prior_config, revision=prior_head
+            repo_root,
+            prior_scope,
+            prior_config,
+            revision=prior_head,
+            module_files=prior_module_files,
         )
         touched, upstream, downstream = resolve_scope_modules(
-            repo_root, scope, config, revision=scope.head_sha
+            repo_root,
+            scope,
+            config,
+            revision=scope.head_sha,
+            module_files=curr_module_files,
         )
     except (OSError, RuntimeError, ValueError, CalledProcessError):
         # An unavailable historical contract cannot establish safe continuation.
@@ -281,10 +304,16 @@ def _evaluate_session_contract_invalidation(
             seen_details.add(tag)
             details.append(tag)
 
-    prior_changed = set(prior_scope.changed_files)
-    if (set(scope.reviewable_files) - set(prior_scope.reviewable_files)) & prior_changed:
-        _add_cause(".guard/config.json")
-        _add_detail("new_reviewable_files_in_prior_diff")
+    record_reviewability_invalidation(
+        prior_scope,
+        prior_config,
+        scope,
+        config,
+        causes,
+        seen_causes,
+        details,
+        seen_details,
+    )
 
     pinned_anchors = merge_task_blueprint_anchors(
         prior_session.task_blueprint_anchors, scope.task_blueprint_anchors
@@ -343,6 +372,8 @@ def _evaluate_session_contract_invalidation(
                 curr_scope=scope,
                 prior_touched=prior_touched,
                 curr_touched=touched,
+                prior_module_files=prior_module_files,
+                curr_module_files=curr_module_files,
                 added=added,
                 manifest_changed=False,
             )

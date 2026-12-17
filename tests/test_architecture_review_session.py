@@ -5689,3 +5689,252 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 trans_details,
                 ("review_selector:rule_scope_globs", "applicable_rules_changed:guard.ui-or-tool"),
             )
+
+    def test_rule_transition_boundary_symlink_override_equivalence_and_reviewability_selectors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            (repo / "docs/standards/rules/frontend-only.md").write_text(
+                "---\n"
+                "id: guard.frontend-only\n"
+                "title: Frontend Only\n"
+                "manifest: AGENTS.md#engineering-quality-policy\n"
+                "---\n\n# Frontend Only\nApplies to frontend scope.\n",
+                encoding="utf-8",
+            )
+            agents_path = repo / "AGENTS.md"
+            agents_path.write_text(
+                agents_path.read_text(encoding="utf-8").replace(
+                    "\n```\n<!-- the-guard-policy:end -->",
+                    "\n  - id: guard.frontend-only\n"
+                    "    severity: block\n"
+                    "    scope: [frontend]\n"
+                    "    summary: Applies to frontend scope.\n"
+                    "    details: docs/standards/rules/frontend-only.md\n"
+                    "    checker: review\n"
+                    "```\n<!-- the-guard-policy:end -->",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs/swift-owner.md").write_text("# Swift Owner\nBaseline.\n", encoding="utf-8")
+            (repo / "ios_app").mkdir(exist_ok=True)
+            (repo / "ios_app/CLAUDE.md").symlink_to("../docs/swift-owner.md")
+            (repo / "ios_app/data.py").write_text("base = 0\n", encoding="utf-8")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["modules"].append({
+                "path": "ios_app",
+                "layer": "service",
+                "role": "iOS application",
+                "languages": ["Swift"],
+                "dependencies": [],
+                "boundary_docs": ["ios_app/CLAUDE.md"],
+            })
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add Swift ios_app module with symlinked boundary doc")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            ro_env = {**env, "FAIL_IF_INVOKED": "1"}
+            warm = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((warm.verdict, warm.mode), ("GO", "full"))
+            base_main_head = _git(repo, "rev-parse", "main")
+            base_topic_head = _git(repo, "rev-parse", "HEAD")
+
+            # 1) Finding #1: Boundary-doc symlink target docs/swift-owner.md in unchanged Swift module
+            # activates frontend rule -> attributes docs/swift-owner.md, NOT ios_app directory or config.
+            (repo / "docs/swift-owner.md").write_text("# Swift Owner\nUpdated boundary.\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "edit symlinked boundary doc of Swift module")
+            symlink_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((symlink_plan.mode, symlink_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(symlink_plan.contract_change_causes, ("docs/swift-owner.md",))
+            self.assertEqual(symlink_plan.contract_change_details, ("applicable_rules_changed:guard.frontend-only",))
+
+            # Verify resolve_scope_modules also records inferred module-root fallback files.
+            (repo / "services/unregistered").mkdir(parents=True, exist_ok=True)
+            (repo / "services/unregistered/helper.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "services/unregistered/helper.py")
+            _git(repo, "commit", "-m", "add unregistered module-root file")
+            inferred_scope = collect_review_scope(repo)
+            inferred_cfg = load_config(repo, revision=inferred_scope.head_sha)
+            inferred_module_files: dict[str, set[str]] = {}
+            inferred_touched, _, _ = resolve_scope_modules(
+                repo, inferred_scope, inferred_cfg, revision=inferred_scope.head_sha, module_files=inferred_module_files
+            )
+            self.assertIn("services/unregistered", inferred_touched)
+            self.assertEqual(inferred_module_files["services/unregistered"], {"services/unregistered/helper.py"})
+            self.assertEqual(inferred_module_files["ios_app"], {"docs/swift-owner.md"})
+
+            # 2a) Finding #2: Removing frontend override ios_app/** while newly touching ios_app/data.py
+            # in an unchanged Swift module matches under BOTH configs -> attributes ios_app/data.py ONLY.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", base_main_head)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg.setdefault("review", {})["rule_scope_globs"] = {"frontend": ["ios_app/**"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "add frontend override ios_app/**")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", base_topic_head)
+            _git(repo, "rebase", "main")
+            run_architecture_review(repo, env=env, force=True)
+
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"].pop("rule_scope_globs", None)
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "remove frontend override ios_app/**")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "ios_app/data.py").write_text("base = 2\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "touch ios_app/data.py after removing equivalent override")
+            equiv_remove_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((equiv_remove_plan.mode, equiv_remove_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(equiv_remove_plan.contract_change_causes, ("ios_app/data.py",))
+            self.assertEqual(equiv_remove_plan.contract_change_details, ("applicable_rules_changed:guard.frontend-only",))
+
+            # 2b) Reverse equivalent transition: adding frontend override ios_app/** while newly touching
+            # ios_app/data.py in an unchanged Swift module also matches under BOTH configs -> ios_app/data.py ONLY.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", base_main_head)
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", base_topic_head)
+            run_architecture_review(repo, env=env, force=True)
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg.setdefault("review", {})["rule_scope_globs"] = {"frontend": ["ios_app/**"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "add equivalent frontend override ios_app/**")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "ios_app/data.py").write_text("base = 3\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "touch ios_app/data.py alongside equivalent override addition")
+            equiv_add_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((equiv_add_plan.mode, equiv_add_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(equiv_add_plan.contract_change_causes, ("ios_app/data.py",))
+            self.assertEqual(equiv_add_plan.contract_change_details, ("applicable_rules_changed:guard.frontend-only",))
+
+            # 2c) Effective override removal: prior override web/** excluded existing ios_app/data.py;
+            # removing it activates built-in Swift match -> attributes .guard/config.json + review_selector:rule_scope_globs.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", base_main_head)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg.setdefault("review", {})["rule_scope_globs"] = {"frontend": ["web/**"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "set narrow frontend override web/**")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", base_topic_head)
+            _git(repo, "rebase", "main")
+            (repo / "ios_app/data.py").write_text("base = 4\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "touch ios_app/data.py while excluded by web/**")
+            run_architecture_review(repo, env=env, force=True)
+
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"].pop("rule_scope_globs", None)
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "remove narrow frontend override web/**")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            effective_remove_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((effective_remove_plan.mode, effective_remove_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(effective_remove_plan.contract_change_causes, (".guard/config.json",))
+            self.assertEqual(
+                effective_remove_plan.contract_change_details,
+                ("review_selector:rule_scope_globs", "applicable_rules_changed:guard.frontend-only"),
+            )
+
+            # 2d) Effective override addition (rule removal): re-adding web/** drops frontend rule on existing ios_app/data.py.
+            run_architecture_review(repo, env=env, force=True)
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg.setdefault("review", {})["rule_scope_globs"] = {"frontend": ["web/**"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "re-add narrow frontend override web/**")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            effective_drop_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((effective_drop_plan.mode, effective_drop_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(effective_drop_plan.contract_change_causes, (".guard/config.json",))
+            self.assertEqual(
+                effective_drop_plan.contract_change_details,
+                ("review_selector:rule_scope_globs", "applicable_rules_changed:guard.frontend-only"),
+            )
+
+            # 3) Finding #3: Existing branch file services/a/view.tsx (already in changed_files under reviewable_extensions=[".py"])
+            # activated solely by adding ".tsx" to reviewable_extensions -> attributes .guard/config.json, NOT view.tsx.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", base_main_head)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg.setdefault("review", {})["reviewable_extensions"] = [".py"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "restrict reviewable_extensions to .py")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", base_topic_head)
+            _git(repo, "rebase", "main")
+            (repo / "services/a/view.tsx").write_text("export const View = () => <div />;\n", encoding="utf-8")
+            _git(repo, "add", "services/a/view.tsx")
+            _git(repo, "commit", "-m", "add view.tsx while .tsx is not reviewable")
+            run_architecture_review(repo, env=env, force=True)
+            prior_ext_session = load_review_session(repo)
+            assert prior_ext_session is not None
+
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["reviewable_extensions"] = [".py", ".tsx"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "add .tsx to reviewable_extensions")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            ext_add_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((ext_add_plan.mode, ext_add_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(ext_add_plan.contract_change_causes, (".guard/config.json",))
+            self.assertIn("new_reviewable_files_in_prior_diff", ext_add_plan.contract_change_details)
+            self.assertIn("review_selector:reviewable_extensions", ext_add_plan.contract_change_details)
+            self.assertIn("applicable_rules_changed:guard.frontend-only", ext_add_plan.contract_change_details)
+
+            # Verify second invalidation consumer also attributes reviewability inclusion to .guard/config.json.
+            ext_scope = collect_review_scope(repo)
+            ext_cfg = load_config(repo, revision=ext_scope.head_sha)
+            ext_pol = load_policy(repo, revision=ext_scope.head_sha, config=ext_cfg)
+            engine_ext_inv = _evaluate_session_contract_invalidation(
+                repo,
+                ext_scope,
+                ext_cfg,
+                ext_pol,
+                prior_ext_session,
+                session_contract_digest=prior_ext_session.session_contract_digest,
+                receipt_contract_changed=True,
+            )
+            self.assertEqual(engine_ext_inv.causes, (".guard/config.json",))
+            self.assertIn("new_reviewable_files_in_prior_diff", engine_ext_inv.details)
+            self.assertIn("review_selector:reviewable_extensions", engine_ext_inv.details)
+
+            # Reverse: removing .tsx from reviewable_extensions while view.tsx stays in changed_files -> .guard/config.json.
+            run_architecture_review(repo, env=env, force=True)
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["reviewable_extensions"] = [".py"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "remove .tsx from reviewable_extensions")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            ext_remove_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((ext_remove_plan.mode, ext_remove_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(ext_remove_plan.contract_change_causes, (".guard/config.json",))
+            self.assertIn("removed_reviewable_files_in_curr_diff", ext_remove_plan.contract_change_details)
+            self.assertIn("review_selector:reviewable_extensions", ext_remove_plan.contract_change_details)
+            self.assertIn("applicable_rules_changed:guard.frontend-only", ext_remove_plan.contract_change_details)
