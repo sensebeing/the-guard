@@ -48,10 +48,11 @@ from the_guard.review.provider import probe_environment, record_provider_cooldow
 from the_guard.review.repository import (
     _collect_branch_delta,
     _is_same_per_file_branch_patch,
+    compute_review_contract_digest,
     contract_change_causes,
+    diagnose_reviewability_changes,
     load_valid_receipt,
     review_logs_dir,
-    compute_review_contract_digest,
 )
 from the_guard.review.session import ReviewResult, ReviewRunLogger
 from the_guard.config import (
@@ -6263,5 +6264,357 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertEqual(partial_remove_plan.contract_change_causes, (".guard/config.json", "tools/run.py"))
             self.assertEqual(
                 partial_remove_plan.contract_change_details,
+                ("review_selector:rule_scope_globs", "applicable_rules_changed:guard.tool-only"),
+            )
+
+    def test_reviewability_paired_contexts_batched_hops_module_globs_and_unrestricted_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            (repo / "docs/standards/rules/frontend-only.md").write_text(
+                "---\n"
+                "id: guard.frontend-only\n"
+                "title: Frontend Only\n"
+                "manifest: AGENTS.md#engineering-quality-policy\n"
+                "---\n\n# Frontend Only\nApplies to frontend scope.\n",
+                encoding="utf-8",
+            )
+            (repo / "docs/standards/rules/tool-only.md").write_text(
+                "---\n"
+                "id: guard.tool-only\n"
+                "title: Tool Only\n"
+                "manifest: AGENTS.md#engineering-quality-policy\n"
+                "---\n\n# Tool Only\nApplies to tool scope.\n",
+                encoding="utf-8",
+            )
+            agents_path = repo / "AGENTS.md"
+            agents_path.write_text(
+                agents_path.read_text(encoding="utf-8").replace(
+                    "\n```\n<!-- the-guard-policy:end -->",
+                    "\n  - id: guard.frontend-only\n"
+                    "    severity: block\n"
+                    "    scope: [frontend]\n"
+                    "    summary: Applies to frontend scope.\n"
+                    "    details: docs/standards/rules/frontend-only.md\n"
+                    "    checker: review\n"
+                    "  - id: guard.tool-only\n"
+                    "    severity: block\n"
+                    "    scope: [tool]\n"
+                    "    summary: Applies to tool scope.\n"
+                    "    details: docs/standards/rules/tool-only.md\n"
+                    "    checker: review\n"
+                    "```\n<!-- the-guard-policy:end -->",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs/swift-owner.md").write_text("# Swift Owner\nBaseline.\n", encoding="utf-8")
+            (repo / "docs/other-owner.md").write_text("# Other Owner\nBaseline.\n", encoding="utf-8")
+            (repo / "docs/ext-link.md").symlink_to("other-owner.md")
+            (repo / "ios_app").mkdir(exist_ok=True)
+            (repo / "ios_app/data.py").write_text("base = 0\n", encoding="utf-8")
+            (repo / "services/orders-app").mkdir(parents=True, exist_ok=True)
+            (repo / "services/orders-app/README.md").write_text("# Orders App\n", encoding="utf-8")
+            (repo / "services/orders-app/run.py").write_text("RUN = 0\n", encoding="utf-8")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["modules"].extend([
+                {
+                    "path": "ios_app",
+                    "layer": "service",
+                    "role": "iOS application",
+                    "languages": ["Swift"],
+                    "dependencies": [],
+                    "boundary_docs": ["docs/ext-link.md"],
+                },
+                {
+                    "path": "services/orders-app",
+                    "layer": "service",
+                    "role": "Orders application",
+                    "languages": ["Python"],
+                    "dependencies": [],
+                    "boundary_docs": ["services/orders-app/README.md"],
+                },
+            ])
+            cfg.setdefault("review", {})["rule_scope_globs"] = {"tool": ["tools/**"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add ios_app external boundary symlink, orders-app module, and tool rule")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            ro_env = {**env, "FAIL_IF_INVOKED": "1"}
+            base_main_head = _git(repo, "rev-parse", "main")
+            base_topic_head = _git(repo, "rev-parse", "HEAD")
+
+            # 1) Finding #1: Cross-revision declaration restoration & withdrawal when merge_base still declares docs/ext-link.md.
+            # Remove boundary_docs declaration on topic, retarget docs/ext-link.md -> swift-owner.md, edit docs/swift-owner.md.
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for mod in cfg["topology"]["modules"]:
+                if mod["path"] == "ios_app":
+                    mod["boundary_docs"] = []
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            (repo / "docs/ext-link.md").unlink()
+            (repo / "docs/ext-link.md").symlink_to("swift-owner.md")
+            (repo / "docs/swift-owner.md").write_text("# Swift Owner\nEdited while undeclared.\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "withdraw ext-link declaration and retarget to edited swift-owner")
+            warm_decl = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((warm_decl.verdict, warm_decl.mode), ("GO", "full"))
+            prior_decl_scope = collect_review_scope(repo)
+            prior_decl_cfg = load_config(repo, revision=prior_decl_scope.head_sha)
+            self.assertNotIn("docs/swift-owner.md", prior_decl_scope.reviewable_files)
+
+            # Restore ONLY the boundary_docs declaration (symlink docs/ext-link.md is unchanged between heads).
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for mod in cfg["topology"]["modules"]:
+                if mod["path"] == "ios_app":
+                    mod["boundary_docs"] = ["docs/ext-link.md"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "restore ext-link boundary_docs declaration")
+
+            curr_decl_scope = collect_review_scope(repo)
+            curr_decl_cfg = load_config(repo, revision=curr_decl_scope.head_sha)
+            self.assertIn("docs/swift-owner.md", curr_decl_scope.reviewable_files)
+            restore_diag = diagnose_reviewability_changes(
+                repo, prior_decl_scope, prior_decl_cfg, curr_decl_scope, curr_decl_cfg
+            )
+            self.assertEqual(restore_diag.changes["docs/swift-owner.md"].causes, (".guard/config.json",))
+            restore_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((restore_plan.mode, restore_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(restore_plan.contract_change_causes, (".guard/config.json",))
+            self.assertIn("new_reviewable_files_in_prior_diff", restore_plan.contract_change_details)
+            self.assertIn("applicable_rules_changed:guard.frontend-only", restore_plan.contract_change_details)
+
+            # Withdrawal mirror: warm review while declared, then withdraw ONLY the declaration (merge_base still declares it).
+            run_architecture_review(repo, env=env, force=True)
+            prior_withdraw_scope = collect_review_scope(repo)
+            prior_withdraw_cfg = load_config(repo, revision=prior_withdraw_scope.head_sha)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for mod in cfg["topology"]["modules"]:
+                if mod["path"] == "ios_app":
+                    mod["boundary_docs"] = []
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "withdraw ext-link boundary_docs declaration again")
+
+            curr_withdraw_scope = collect_review_scope(repo)
+            curr_withdraw_cfg = load_config(repo, revision=curr_withdraw_scope.head_sha)
+            withdraw_diag = diagnose_reviewability_changes(
+                repo, prior_withdraw_scope, prior_withdraw_cfg, curr_withdraw_scope, curr_withdraw_cfg
+            )
+            self.assertEqual(withdraw_diag.changes["docs/swift-owner.md"].causes, (".guard/config.json",))
+            withdraw_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((withdraw_plan.mode, withdraw_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(withdraw_plan.contract_change_causes, (".guard/config.json",))
+            self.assertIn("removed_reviewable_files_in_curr_diff", withdraw_plan.contract_change_details)
+            self.assertIn("applicable_rules_changed:guard.frontend-only", withdraw_plan.contract_change_details)
+
+            # 2) Finding #2: Batched counterpart-hop lookups keep Git subprocess count O(1) from N=1 to N=5 symlinks.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", base_main_head)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["blueprint_globs"] = ["docs/plans/*.md"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            (repo / "notes").mkdir(exist_ok=True)
+            for idx in range(5):
+                (repo / f"notes/doc_{idx}.txt").write_text(f"base {idx}\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "enable blueprint_globs and add baseline notes")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", base_topic_head)
+            _git(repo, "rebase", "main")
+            for idx in range(5):
+                (repo / f"notes/doc_{idx}.txt").write_text(f"edited {idx}\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "edit 5 non-reviewable note files")
+            prior_batch_scope = collect_review_scope(repo)
+            prior_batch_cfg = load_config(repo, revision=prior_batch_scope.head_sha)
+            prior_batch_base_cfg = load_config(repo, revision=prior_batch_scope.merge_base, allow_historical=True)
+
+            _git(repo, "switch", "main")
+            (repo / "docs/plans").mkdir(parents=True, exist_ok=True)
+            (repo / "docs/plans/link_0.md").symlink_to("../../notes/doc_0.txt")
+            _git(repo, "add", "docs/plans/link_0.md")
+            _git(repo, "commit", "-m", "introduce 1 blueprint symlink")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            scope_n1 = collect_review_scope(repo)
+            cfg_n1 = load_config(repo, revision=scope_n1.head_sha)
+            base_cfg_n1 = load_config(repo, revision=scope_n1.merge_base, allow_historical=True)
+
+            real_run = subprocess.run
+            with mock.patch("subprocess.run", wraps=real_run) as run_spy_n1:
+                diag_n1 = diagnose_reviewability_changes(
+                    repo,
+                    prior_batch_scope,
+                    prior_batch_cfg,
+                    scope_n1,
+                    cfg_n1,
+                    prior_base_config=prior_batch_base_cfg,
+                    curr_base_config=base_cfg_n1,
+                )
+            git_calls_n1 = run_spy_n1.call_count
+            self.assertEqual(diag_n1.changes["notes/doc_0.txt"].causes, ("docs/plans/link_0.md",))
+
+            _git(repo, "switch", "main")
+            for idx in range(1, 5):
+                (repo / f"docs/plans/link_{idx}.md").symlink_to(f"../../notes/doc_{idx}.txt")
+            _git(repo, "add", "docs/plans")
+            _git(repo, "commit", "-m", "introduce 4 more blueprint symlinks (total 5)")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            scope_n5 = collect_review_scope(repo)
+            cfg_n5 = load_config(repo, revision=scope_n5.head_sha)
+            base_cfg_n5 = load_config(repo, revision=scope_n5.merge_base, allow_historical=True)
+
+            with mock.patch("subprocess.run", wraps=real_run) as run_spy_n5:
+                diag_n5 = diagnose_reviewability_changes(
+                    repo,
+                    prior_batch_scope,
+                    prior_batch_cfg,
+                    scope_n5,
+                    cfg_n5,
+                    prior_base_config=prior_batch_base_cfg,
+                    curr_base_config=base_cfg_n5,
+                )
+            git_calls_n5 = run_spy_n5.call_count
+            for idx in range(5):
+                self.assertEqual(diag_n5.changes[f"notes/doc_{idx}.txt"].causes, (f"docs/plans/link_{idx}.md",))
+            self.assertEqual(git_calls_n5, git_calls_n1)
+
+            # 3) Finding #3: Glob matches against module directories expand via module_files in BOTH directions.
+            # 3a) services/*/run.py -> services/*-app while newly touching services/orders-app/run.py -> file ONLY.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", base_main_head)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"] = {"tool": ["services/*/run.py"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "set tool selector to services/*/run.py")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", base_topic_head)
+            _git(repo, "rebase", "main")
+            run_architecture_review(repo, env=env, force=True)
+
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"] = {"tool": ["services/*-app"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "switch tool selector to module glob services/*-app")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "services/orders-app/run.py").write_text("RUN = 1\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "touch services/orders-app/run.py")
+
+            mod_glob_add_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((mod_glob_add_plan.mode, mod_glob_add_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(mod_glob_add_plan.contract_change_causes, ("services/orders-app/run.py",))
+            self.assertEqual(mod_glob_add_plan.contract_change_details, ("applicable_rules_changed:guard.tool-only",))
+
+            # 3b) Removal mirror: prior has services/orders-app/run.py under services/*-app;
+            # switch back to services/*/run.py AND revert services/orders-app/run.py -> file ONLY.
+            run_architecture_review(repo, env=env, force=True)
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"] = {"tool": ["services/*/run.py"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "switch tool selector back to services/*/run.py")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "services/orders-app/run.py").write_text("RUN = 0\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "revert services/orders-app/run.py")
+
+            mod_glob_remove_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((mod_glob_remove_plan.mode, mod_glob_remove_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(mod_glob_remove_plan.contract_change_causes, ("services/orders-app/run.py",))
+            self.assertEqual(mod_glob_remove_plan.contract_change_details, ("applicable_rules_changed:guard.tool-only",))
+
+            # 3c) Reverse addition: services/*-app -> services/*/run.py while newly touching services/orders-app/run.py -> file ONLY.
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"] = {"tool": ["services/*-app"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "set tool selector to services/*-app")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            run_architecture_review(repo, env=env, force=True)
+
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"] = {"tool": ["services/*/run.py"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "switch tool selector to services/*/run.py")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "services/orders-app/run.py").write_text("RUN = 2\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "touch services/orders-app/run.py under services/*/run.py")
+
+            mod_glob_rev_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((mod_glob_rev_plan.mode, mod_glob_rev_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(mod_glob_rev_plan.contract_change_causes, ("services/orders-app/run.py",))
+            self.assertEqual(mod_glob_rev_plan.contract_change_details, ("applicable_rules_changed:guard.tool-only",))
+
+            # 4) Finding #4: Unrestricted tag partial overlap in BOTH directions.
+            # 4a) Removing tools/** override (becoming unrestricted) while simultaneously adding tools/run.py
+            # on a branch with existing scripts/helper.py -> preserves .guard/config.json + review_selector:rule_scope_globs.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", base_main_head)
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", base_topic_head)
+            (repo / "scripts").mkdir(exist_ok=True)
+            (repo / "scripts/helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+            _git(repo, "add", "scripts/helper.py")
+            _git(repo, "commit", "-m", "add scripts/helper.py under tools/** selector")
+            run_architecture_review(repo, env=env, force=True)
+
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"].pop("rule_scope_globs", None)
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "remove tools/** override so tool tag is unrestricted")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "tools").mkdir(exist_ok=True)
+            (repo / "tools/run.py").write_text("RUN = 1\n", encoding="utf-8")
+            _git(repo, "add", "tools/run.py")
+            _git(repo, "commit", "-m", "add tools/run.py alongside unrestricted tool transition")
+
+            unrestricted_add_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((unrestricted_add_plan.mode, unrestricted_add_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(unrestricted_add_plan.contract_change_causes, (".guard/config.json",))
+            self.assertEqual(
+                unrestricted_add_plan.contract_change_details,
+                ("review_selector:rule_scope_globs", "applicable_rules_changed:guard.tool-only"),
+            )
+
+            # 4b) Symmetric direction: adding tools/** override (leaving unrestricted) while simultaneously
+            # removing tools/run.py on a branch keeping scripts/helper.py -> .guard/config.json + review_selector:rule_scope_globs.
+            run_architecture_review(repo, env=env, force=True)
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"] = {"tool": ["tools/**"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "re-add tools/** override restricting tool tag")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            _git(repo, "rm", "tools/run.py")
+            _git(repo, "commit", "-m", "remove tools/run.py alongside tools/** restriction")
+
+            unrestricted_remove_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((unrestricted_remove_plan.mode, unrestricted_remove_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(unrestricted_remove_plan.contract_change_causes, (".guard/config.json",))
+            self.assertEqual(
+                unrestricted_remove_plan.contract_change_details,
                 ("review_selector:rule_scope_globs", "applicable_rules_changed:guard.tool-only"),
             )

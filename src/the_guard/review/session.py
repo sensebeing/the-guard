@@ -804,14 +804,16 @@ def diagnose_applicable_rule_transition(
             if tag_ev.unrestricted:
                 ev_reviewable = active_scope.reviewable_files
                 ev_touched = active_sorted_touched
+                direct_ev_modules: set[str] = set()
             else:
                 ev_file_set = {
                     path for path in tag_ev.file_paths if path in active_reviewable
                 }
-                ev_module_set = set(tag_ev.module_paths) | {
+                direct_ev_modules = set(tag_ev.module_paths) | {
                     path for path in tag_ev.file_paths if path in active_touched
                 }
-                for module_path in tag_ev.module_paths:
+                ev_module_set = set(direct_ev_modules)
+                for module_path in direct_ev_modules:
                     ev_file_set.update(active_module_files.get(module_path, ()))
                 if ev_file_set:
                     for module_path, mod_files in active_module_files.items():
@@ -832,27 +834,38 @@ def diagnose_applicable_rule_transition(
                 effective_selector_changed = True
                 _add_cause(".guard/config.json")
                 tag_attributed = True
-            elif not tag_ev.unrestricted:
-                existing_ev_files = tuple(
-                    path for path in ev_reviewable if path not in diff_reviewable
-                )
-                existing_ev_file_set = set(existing_ev_files)
-                existing_ev_module_set = {
-                    module_path
-                    for module_path in tag_ev.module_paths
-                    if module_path not in diff_touched
-                } | {
-                    path
-                    for path in tag_ev.file_paths
-                    if path in active_touched and path not in diff_touched
-                }
-                if existing_ev_file_set:
-                    for module_path, mod_files in active_module_files.items():
-                        if module_path not in diff_touched and existing_ev_file_set.intersection(
-                            mod_files
-                        ):
-                            existing_ev_module_set.add(module_path)
-                existing_ev_modules = tuple(sorted(existing_ev_module_set))
+            else:
+                if tag_ev.unrestricted:
+                    existing_ev_files = tuple(
+                        path for path in ev_reviewable if path not in diff_reviewable
+                    )
+                    existing_ev_modules = tuple(
+                        module_path for module_path in ev_touched if module_path not in diff_touched
+                    )
+                else:
+                    existing_direct_modules = {
+                        module_path
+                        for module_path in direct_ev_modules
+                        if module_path not in diff_touched
+                    }
+                    existing_ev_file_set = {
+                        path for path in ev_reviewable if path not in diff_reviewable
+                    }
+                    for module_path in existing_direct_modules:
+                        existing_ev_file_set.update(
+                            path
+                            for path in active_module_files.get(module_path, ())
+                            if path not in diff_reviewable
+                        )
+                    existing_ev_module_set = set(existing_direct_modules)
+                    if existing_ev_file_set:
+                        for module_path, mod_files in active_module_files.items():
+                            if module_path not in diff_touched and existing_ev_file_set.intersection(
+                                mod_files
+                            ):
+                                existing_ev_module_set.add(module_path)
+                    existing_ev_files = tuple(sorted(existing_ev_file_set))
+                    existing_ev_modules = tuple(sorted(existing_ev_module_set))
                 if (existing_ev_files or existing_ev_modules) and _match_scope_tag(
                     tag,
                     existing_ev_files,

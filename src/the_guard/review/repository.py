@@ -17,7 +17,6 @@ from ..git_helpers import (
     diff_has_content,
     git_ok,
     local_branch_behind_origin,
-    resolve_revision_symlinks,
     stream_patch_id,
     tree_entries_map,
 )
@@ -49,6 +48,7 @@ from .documents import (
     normalize_task_blueprint_anchors,
     resolve_scope_modules,
     resolved_contract_paths,
+    resolved_document_aliases,
     resolved_document_paths,
 )
 from .session import (
@@ -313,9 +313,9 @@ class _RevisionReviewabilityContext:
     contract_roots: frozenset[str]
     blueprint_roots: frozenset[str]
     retained_roots: frozenset[str]
-    entries: dict[str, tuple[str, str]]
+    entries: dict[str, tuple[str, str] | None]
     chains: dict[str, tuple[str, ...]]
-    aliases_by_root: dict[str, frozenset[str]]
+    roots_by_alias: dict[str, tuple[str, ...]]
 
 
 def _build_revision_reviewability_context(
@@ -327,21 +327,26 @@ def _build_revision_reviewability_context(
     contract_roots = frozenset(contract_document_paths(config))
     blueprint_roots = frozenset(_configured_blueprint_paths(repo_root, config, revision))
     all_roots = contract_roots | blueprint_roots | retained_roots
-    entries = _tree_entries(repo_root, all_roots, revision) if all_roots else {}
-    symlink_roots = [
-        path for path in all_roots if entries.get(path, (None,))[0] == "120000"
-    ]
-    chains = (
-        resolve_revision_symlinks(
-            repo_root, symlink_roots, revision=revision, tree_entries=entries
+    raw_entries: dict[str, tuple[str, str]] = {}
+    chains: dict[str, tuple[str, ...]] = {}
+    aliases = (
+        resolved_document_aliases(
+            repo_root,
+            revision,
+            all_roots,
+            tree_entries=raw_entries,
+            symlink_chains=chains,
         )
-        if symlink_roots
+        if all_roots
         else {}
     )
-    aliases_by_root = {
-        root: frozenset(chains.get(root, (root,)))
-        for root in all_roots
-    }
+    entries: dict[str, tuple[str, str] | None] = dict(raw_entries)
+    for root in all_roots:
+        entries.setdefault(root, None)
+    roots_map: dict[str, list[str]] = {}
+    for root in sorted(aliases):
+        for alias in aliases[root]:
+            roots_map.setdefault(alias, []).append(root)
     return _RevisionReviewabilityContext(
         revision=revision,
         config=config,
@@ -350,7 +355,7 @@ def _build_revision_reviewability_context(
         retained_roots=retained_roots,
         entries=entries,
         chains=chains,
-        aliases_by_root=aliases_by_root,
+        roots_by_alias={alias: tuple(roots) for alias, roots in roots_map.items()},
     )
 
 
@@ -380,8 +385,41 @@ def _build_scope_reviewability_contexts(
     return tuple(contexts)
 
 
-def _diagnose_single_reviewability_flip(
+def _alias_chain_hops(
+    ctx: _RevisionReviewabilityContext, root: str, path: str
+) -> tuple[str, ...]:
+    chain = ctx.chains.get(root, (root,))
+    idx = chain.index(path) if path in chain else 0
+    return chain[:idx] if idx > 0 else (root,)
+
+
+def _preload_counterpart_chain_hops(
     repo_root: Path,
+    affected_paths: set[str],
+    active_contexts: tuple[_RevisionReviewabilityContext, ...],
+    other_contexts: tuple[_RevisionReviewabilityContext, ...],
+) -> None:
+    if not affected_paths:
+        return
+    missing_by_other_idx: dict[int, set[str]] = {}
+    for ctx_index, ctx in enumerate(active_contexts):
+        other_idx = min(ctx_index, len(other_contexts) - 1)
+        other_ctx = other_contexts[other_idx]
+        for path in affected_paths:
+            for root in ctx.roots_by_alias.get(path, ()):
+                if root == path:
+                    continue
+                for hop in _alias_chain_hops(ctx, root, path):
+                    if hop not in other_ctx.entries:
+                        missing_by_other_idx.setdefault(other_idx, set()).add(hop)
+    for other_idx, missing_hops in missing_by_other_idx.items():
+        other_ctx = other_contexts[other_idx]
+        fetched = _tree_entries(repo_root, missing_hops, other_ctx.revision)
+        for hop in missing_hops:
+            other_ctx.entries[hop] = fetched.get(hop)
+
+
+def _diagnose_single_reviewability_flip(
     path: str,
     *,
     added: bool,
@@ -389,8 +427,6 @@ def _diagnose_single_reviewability_flip(
     other_head_config: GuardConfig,
     active_contexts: tuple[_RevisionReviewabilityContext, ...],
     other_contexts: tuple[_RevisionReviewabilityContext, ...],
-    other_contract_roots: frozenset[str],
-    other_blueprint_roots: frozenset[str],
 ) -> ReviewabilityPathChange:
     causes: list[str] = []
     seen_causes: set[str] = set()
@@ -412,24 +448,32 @@ def _diagnose_single_reviewability_flip(
             seen_details.add(detail)
             details.append(detail)
 
+    def _changed_hops(
+        ctx: _RevisionReviewabilityContext,
+        other_ctx: _RevisionReviewabilityContext,
+        root: str,
+    ) -> tuple[str, ...]:
+        hops = _alias_chain_hops(ctx, root, path)
+        return tuple(
+            hop for hop in hops if ctx.entries.get(hop) != other_ctx.entries.get(hop)
+        )
+
     def _attribute_alias_root(
-        ctx_index: int, ctx: _RevisionReviewabilityContext, root: str
+        ctx: _RevisionReviewabilityContext,
+        other_ctx: _RevisionReviewabilityContext,
+        root: str,
+        *,
+        allow_unchanged_root_fallback: bool = False,
     ) -> None:
         if root == path:
             _add_cause(root)
             return
-        chain = ctx.chains.get(root, (root,))
-        idx = chain.index(path) if path in chain else 0
-        hops = chain[:idx] if idx > 0 else (root,)
-        other_ctx = other_contexts[min(ctx_index, len(other_contexts) - 1)]
-        missing = [hop for hop in hops if hop not in other_ctx.entries]
-        if missing:
-            other_ctx.entries.update(_tree_entries(repo_root, missing, other_ctx.revision))
-        changed_hops = tuple(
-            hop for hop in hops if ctx.entries.get(hop) != other_ctx.entries.get(hop)
-        )
-        for hop in (changed_hops or (root,)):
-            _add_cause(hop)
+        changed_hops = _changed_hops(ctx, other_ctx, root)
+        if changed_hops:
+            for hop in changed_hops:
+                _add_cause(hop)
+        elif allow_unchanged_root_fallback:
+            _add_cause(root)
 
     if is_reviewable_path(
         path, active_head_config, contract_paths=set()
@@ -462,25 +506,21 @@ def _diagnose_single_reviewability_flip(
             ) or not is_reviewable_path(path, active_without_field, contract_paths=set()):
                 _add_cause(".guard/config.json")
 
-    other_configs = tuple(ctx.config for ctx in other_contexts)
     for ctx_index, ctx in enumerate(active_contexts):
-        matching_roots = sorted(
-            root for root, aliases in ctx.aliases_by_root.items() if path in aliases
-        )
-        for root in matching_roots:
+        other_ctx = other_contexts[min(ctx_index, len(other_contexts) - 1)]
+        for root in ctx.roots_by_alias.get(path, ()):
             if root in ctx.contract_roots:
-                if root in other_contract_roots:
-                    _attribute_alias_root(ctx_index, ctx, root)
+                if root in other_ctx.contract_roots:
+                    _attribute_alias_root(ctx, other_ctx, root)
                 else:
                     _add_cause(".guard/config.json")
             if root in ctx.blueprint_roots:
-                if root in other_blueprint_roots or any(
-                    is_configured_blueprint_path(root, oc) for oc in other_configs
+                if root in other_ctx.blueprint_roots or is_configured_blueprint_path(
+                    root, other_ctx.config
                 ):
-                    _attribute_alias_root(ctx_index, ctx, root)
+                    _attribute_alias_root(ctx, other_ctx, root)
                 else:
                     _add_cause(".guard/config.json")
-                    other_ctx = other_contexts[min(ctx_index, len(other_contexts) - 1)]
                     for key in _BLUEPRINT_SELECTOR_KEYS:
                         if (key in ctx.config.review) == (key in other_ctx.config.review) and (
                             ctx.config.review.get(key) == other_ctx.config.review.get(key)
@@ -497,7 +537,12 @@ def _diagnose_single_reviewability_flip(
                         ) or not is_configured_blueprint_path(root, active_without_key):
                             _add_detail(f"review_selector:{key}")
             if root in ctx.retained_roots:
-                _attribute_alias_root(ctx_index, ctx, root)
+                _attribute_alias_root(
+                    ctx,
+                    other_ctx,
+                    root,
+                    allow_unchanged_root_fallback=root not in other_ctx.retained_roots,
+                )
 
     if not causes:
         _add_cause(path)
@@ -540,35 +585,31 @@ def diagnose_reviewability_changes(
     curr_contexts = _build_scope_reviewability_contexts(
         repo_root, curr_scope, curr_config, curr_base_config
     )
-    prior_contract_roots = frozenset().union(*(ctx.contract_roots for ctx in prior_contexts))
-    curr_contract_roots = frozenset().union(*(ctx.contract_roots for ctx in curr_contexts))
-    prior_blueprint_roots = frozenset().union(*(ctx.blueprint_roots for ctx in prior_contexts))
-    curr_blueprint_roots = frozenset().union(*(ctx.blueprint_roots for ctx in curr_contexts))
+    _preload_counterpart_chain_hops(
+        repo_root, newly_reviewable, curr_contexts, prior_contexts
+    )
+    _preload_counterpart_chain_hops(
+        repo_root, removed_reviewable, prior_contexts, curr_contexts
+    )
 
     changes: dict[str, ReviewabilityPathChange] = {}
     for path in sorted(newly_reviewable):
         changes[path] = _diagnose_single_reviewability_flip(
-            repo_root,
             path,
             added=True,
             active_head_config=curr_config,
             other_head_config=prior_config,
             active_contexts=curr_contexts,
             other_contexts=prior_contexts,
-            other_contract_roots=prior_contract_roots,
-            other_blueprint_roots=prior_blueprint_roots,
         )
     for path in sorted(removed_reviewable):
         changes[path] = _diagnose_single_reviewability_flip(
-            repo_root,
             path,
             added=False,
             active_head_config=prior_config,
             other_head_config=curr_config,
             active_contexts=prior_contexts,
             other_contexts=curr_contexts,
-            other_contract_roots=curr_contract_roots,
-            other_blueprint_roots=curr_blueprint_roots,
         )
     return ReviewabilityChangeDiagnosis(changes=changes)
 
