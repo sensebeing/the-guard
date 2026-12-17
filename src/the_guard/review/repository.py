@@ -5,8 +5,8 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import subprocess
-from collections.abc import Iterable, Iterator
-from dataclasses import replace
+from collections.abc import Collection, Iterable, Iterator
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -17,6 +17,7 @@ from ..git_helpers import (
     diff_has_content,
     git_ok,
     local_branch_behind_origin,
+    resolve_revision_symlinks,
     stream_patch_id,
     tree_entries_map,
 )
@@ -37,6 +38,8 @@ from .contract import (
     SubmoduleChange,
 )
 from .documents import (
+    _configured_blueprint_paths,
+    _tree_entries,
     changed_document_paths,
     changed_task_blueprints,
     contract_document_paths,
@@ -50,6 +53,8 @@ from .documents import (
 )
 from .session import (
     UTC,
+    ReviewabilityChangeDiagnosis,
+    ReviewabilityPathChange,
     ReviewResult,
     ReviewSessionState,
     active_guard_runtime,
@@ -269,6 +274,303 @@ def _is_scope_contract(rel_path: str, config: GuardConfig, contract_paths: set[s
         if contract_paths is None
         else rel_path in contract_paths
     )
+
+
+_REVIEWABILITY_SELECTOR_KEYS = (
+    "reviewable_extensions",
+    "reviewable_prefixes",
+    "extra_reviewable_paths",
+    "service_config_roots",
+    "blueprint_globs",
+    "operational_ledgers",
+)
+_ROOT_REVIEWABILITY_CONFIG_FIELDS = (
+    "manifest_file",
+    "instruction_file",
+    "detail_dir",
+)
+_BLUEPRINT_SELECTOR_KEYS = (
+    "blueprint_globs",
+    "operational_ledgers",
+)
+
+
+def _config_with_review_selector(
+    base: GuardConfig, source: GuardConfig, key: str
+) -> GuardConfig:
+    review = dict(base.review)
+    if key in source.review:
+        review[key] = source.review[key]
+    else:
+        review.pop(key, None)
+    return replace(base, review=review)
+
+
+@dataclass(frozen=True)
+class _RevisionReviewabilityContext:
+    revision: str
+    config: GuardConfig
+    contract_roots: frozenset[str]
+    blueprint_roots: frozenset[str]
+    retained_roots: frozenset[str]
+    entries: dict[str, tuple[str, str]]
+    chains: dict[str, tuple[str, ...]]
+    aliases_by_root: dict[str, frozenset[str]]
+
+
+def _build_revision_reviewability_context(
+    repo_root: Path,
+    revision: str,
+    config: GuardConfig,
+    retained_roots: frozenset[str],
+) -> _RevisionReviewabilityContext:
+    contract_roots = frozenset(contract_document_paths(config))
+    blueprint_roots = frozenset(_configured_blueprint_paths(repo_root, config, revision))
+    all_roots = contract_roots | blueprint_roots | retained_roots
+    entries = _tree_entries(repo_root, all_roots, revision) if all_roots else {}
+    symlink_roots = [
+        path for path in all_roots if entries.get(path, (None,))[0] == "120000"
+    ]
+    chains = (
+        resolve_revision_symlinks(
+            repo_root, symlink_roots, revision=revision, tree_entries=entries
+        )
+        if symlink_roots
+        else {}
+    )
+    aliases_by_root = {
+        root: frozenset(chains.get(root, (root,)))
+        for root in all_roots
+    }
+    return _RevisionReviewabilityContext(
+        revision=revision,
+        config=config,
+        contract_roots=contract_roots,
+        blueprint_roots=blueprint_roots,
+        retained_roots=retained_roots,
+        entries=entries,
+        chains=chains,
+        aliases_by_root=aliases_by_root,
+    )
+
+
+def _build_scope_reviewability_contexts(
+    repo_root: Path,
+    scope: ReviewScope,
+    head_config: GuardConfig,
+    base_config: GuardConfig | None,
+) -> tuple[_RevisionReviewabilityContext, ...]:
+    retained = frozenset(scope.task_blueprint_anchors)
+    contexts = [
+        _build_revision_reviewability_context(
+            repo_root, scope.head_sha, head_config, retained
+        )
+    ]
+    if scope.merge_base and scope.merge_base != scope.head_sha:
+        resolved_base_cfg = (
+            base_config
+            if base_config is not None
+            else load_config(repo_root, revision=scope.merge_base, allow_historical=True)
+        )
+        contexts.append(
+            _build_revision_reviewability_context(
+                repo_root, scope.merge_base, resolved_base_cfg, retained
+            )
+        )
+    return tuple(contexts)
+
+
+def _diagnose_single_reviewability_flip(
+    repo_root: Path,
+    path: str,
+    *,
+    added: bool,
+    active_head_config: GuardConfig,
+    other_head_config: GuardConfig,
+    active_contexts: tuple[_RevisionReviewabilityContext, ...],
+    other_contexts: tuple[_RevisionReviewabilityContext, ...],
+    other_contract_roots: frozenset[str],
+    other_blueprint_roots: frozenset[str],
+) -> ReviewabilityPathChange:
+    causes: list[str] = []
+    seen_causes: set[str] = set()
+    direction_detail = (
+        "new_reviewable_files_in_prior_diff"
+        if added
+        else "removed_reviewable_files_in_curr_diff"
+    )
+    details: list[str] = [direction_detail]
+    seen_details: set[str] = {direction_detail}
+
+    def _add_cause(cause: str) -> None:
+        if cause and cause not in seen_causes:
+            seen_causes.add(cause)
+            causes.append(cause)
+
+    def _add_detail(detail: str) -> None:
+        if detail and detail not in seen_details:
+            seen_details.add(detail)
+            details.append(detail)
+
+    def _attribute_alias_root(
+        ctx_index: int, ctx: _RevisionReviewabilityContext, root: str
+    ) -> None:
+        if root == path:
+            _add_cause(root)
+            return
+        chain = ctx.chains.get(root, (root,))
+        idx = chain.index(path) if path in chain else 0
+        hops = chain[:idx] if idx > 0 else (root,)
+        other_ctx = other_contexts[min(ctx_index, len(other_contexts) - 1)]
+        missing = [hop for hop in hops if hop not in other_ctx.entries]
+        if missing:
+            other_ctx.entries.update(_tree_entries(repo_root, missing, other_ctx.revision))
+        changed_hops = tuple(
+            hop for hop in hops if ctx.entries.get(hop) != other_ctx.entries.get(hop)
+        )
+        for hop in (changed_hops or (root,)):
+            _add_cause(hop)
+
+    if is_reviewable_path(
+        path, active_head_config, contract_paths=set()
+    ) and not is_reviewable_path(path, other_head_config, contract_paths=set()):
+        for key in _REVIEWABILITY_SELECTOR_KEYS:
+            if (key in active_head_config.review) == (key in other_head_config.review) and (
+                active_head_config.review.get(key) == other_head_config.review.get(key)
+            ):
+                continue
+            other_with_key = _config_with_review_selector(
+                other_head_config, active_head_config, key
+            )
+            active_without_key = _config_with_review_selector(
+                active_head_config, other_head_config, key
+            )
+            if is_reviewable_path(
+                path, other_with_key, contract_paths=set()
+            ) or not is_reviewable_path(path, active_without_key, contract_paths=set()):
+                _add_cause(".guard/config.json")
+                _add_detail(f"review_selector:{key}")
+        for field_name in _ROOT_REVIEWABILITY_CONFIG_FIELDS:
+            active_val = getattr(active_head_config, field_name)
+            other_val = getattr(other_head_config, field_name)
+            if active_val == other_val:
+                continue
+            other_with_field = replace(other_head_config, **{field_name: active_val})
+            active_without_field = replace(active_head_config, **{field_name: other_val})
+            if is_reviewable_path(
+                path, other_with_field, contract_paths=set()
+            ) or not is_reviewable_path(path, active_without_field, contract_paths=set()):
+                _add_cause(".guard/config.json")
+
+    other_configs = tuple(ctx.config for ctx in other_contexts)
+    for ctx_index, ctx in enumerate(active_contexts):
+        matching_roots = sorted(
+            root for root, aliases in ctx.aliases_by_root.items() if path in aliases
+        )
+        for root in matching_roots:
+            if root in ctx.contract_roots:
+                if root in other_contract_roots:
+                    _attribute_alias_root(ctx_index, ctx, root)
+                else:
+                    _add_cause(".guard/config.json")
+            if root in ctx.blueprint_roots:
+                if root in other_blueprint_roots or any(
+                    is_configured_blueprint_path(root, oc) for oc in other_configs
+                ):
+                    _attribute_alias_root(ctx_index, ctx, root)
+                else:
+                    _add_cause(".guard/config.json")
+                    other_ctx = other_contexts[min(ctx_index, len(other_contexts) - 1)]
+                    for key in _BLUEPRINT_SELECTOR_KEYS:
+                        if (key in ctx.config.review) == (key in other_ctx.config.review) and (
+                            ctx.config.review.get(key) == other_ctx.config.review.get(key)
+                        ):
+                            continue
+                        other_with_key = _config_with_review_selector(
+                            other_ctx.config, ctx.config, key
+                        )
+                        active_without_key = _config_with_review_selector(
+                            ctx.config, other_ctx.config, key
+                        )
+                        if is_configured_blueprint_path(
+                            root, other_with_key
+                        ) or not is_configured_blueprint_path(root, active_without_key):
+                            _add_detail(f"review_selector:{key}")
+            if root in ctx.retained_roots:
+                _attribute_alias_root(ctx_index, ctx, root)
+
+    if not causes:
+        _add_cause(path)
+
+    return ReviewabilityPathChange(
+        added=added,
+        causes=tuple(causes),
+        details=tuple(details),
+    )
+
+
+def diagnose_reviewability_changes(
+    repo_root: Path,
+    prior_scope: ReviewScope,
+    prior_config: GuardConfig,
+    curr_scope: ReviewScope,
+    curr_config: GuardConfig,
+    *,
+    paths: Collection[str] | None = None,
+    prior_base_config: GuardConfig | None = None,
+    curr_base_config: GuardConfig | None = None,
+) -> ReviewabilityChangeDiagnosis:
+    """Attribute per-path reviewability membership changes using collect_review_scope rules."""
+    prior_changed = set(prior_scope.changed_files)
+    curr_changed = set(curr_scope.changed_files)
+    prior_reviewable = set(prior_scope.reviewable_files)
+    curr_reviewable = set(curr_scope.reviewable_files)
+    newly_reviewable = (curr_reviewable - prior_reviewable) & prior_changed
+    removed_reviewable = (prior_reviewable - curr_reviewable) & curr_changed
+    if paths is not None:
+        path_filter = set(paths)
+        newly_reviewable &= path_filter
+        removed_reviewable &= path_filter
+    if not newly_reviewable and not removed_reviewable:
+        return ReviewabilityChangeDiagnosis()
+
+    prior_contexts = _build_scope_reviewability_contexts(
+        repo_root, prior_scope, prior_config, prior_base_config
+    )
+    curr_contexts = _build_scope_reviewability_contexts(
+        repo_root, curr_scope, curr_config, curr_base_config
+    )
+    prior_contract_roots = frozenset().union(*(ctx.contract_roots for ctx in prior_contexts))
+    curr_contract_roots = frozenset().union(*(ctx.contract_roots for ctx in curr_contexts))
+    prior_blueprint_roots = frozenset().union(*(ctx.blueprint_roots for ctx in prior_contexts))
+    curr_blueprint_roots = frozenset().union(*(ctx.blueprint_roots for ctx in curr_contexts))
+
+    changes: dict[str, ReviewabilityPathChange] = {}
+    for path in sorted(newly_reviewable):
+        changes[path] = _diagnose_single_reviewability_flip(
+            repo_root,
+            path,
+            added=True,
+            active_head_config=curr_config,
+            other_head_config=prior_config,
+            active_contexts=curr_contexts,
+            other_contexts=prior_contexts,
+            other_contract_roots=prior_contract_roots,
+            other_blueprint_roots=prior_blueprint_roots,
+        )
+    for path in sorted(removed_reviewable):
+        changes[path] = _diagnose_single_reviewability_flip(
+            repo_root,
+            path,
+            added=False,
+            active_head_config=prior_config,
+            other_head_config=curr_config,
+            active_contexts=prior_contexts,
+            other_contexts=curr_contexts,
+            other_contract_roots=curr_contract_roots,
+            other_blueprint_roots=curr_blueprint_roots,
+        )
+    return ReviewabilityChangeDiagnosis(changes=changes)
 
 
 def _classify_file_tier(

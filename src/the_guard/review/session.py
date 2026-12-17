@@ -80,14 +80,6 @@ _REVIEW_SELECTOR_KEYS = frozenset({
     "operational_ledgers",
     "rule_scope_globs",
 })
-_REVIEWABILITY_SELECTOR_KEYS = (
-    "reviewable_extensions",
-    "reviewable_prefixes",
-    "extra_reviewable_paths",
-    "service_config_roots",
-    "blueprint_globs",
-    "operational_ledgers",
-)
 _EMPTY_DEFAULT_LIST_REVIEW_SELECTORS = frozenset({
     "extra_reviewable_paths",
     "reviewable_prefixes",
@@ -646,46 +638,44 @@ def applicable_policy_rules(
     )
 
 
-def _changed_reviewability_selector_details(
-    prior_config: GuardConfig, curr_config: GuardConfig
-) -> tuple[str, ...]:
-    return tuple(
-        f"review_selector:{key}"
-        for key in _REVIEWABILITY_SELECTOR_KEYS
-        if prior_config.review.get(key) != curr_config.review.get(key)
-    )
+@dataclass(frozen=True)
+class ReviewabilityPathChange:
+    """Exact causes and details explaining why one existing branch file flipped reviewability."""
+
+    added: bool
+    causes: tuple[str, ...] = ()
+    details: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReviewabilityChangeDiagnosis:
+    """Per-path reviewability transitions computed by the scope owner."""
+
+    changes: Mapping[str, ReviewabilityPathChange] = field(default_factory=dict)
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(self.changes)
 
 
 def record_reviewability_invalidation(
-    prior_scope: ReviewScope,
-    prior_config: GuardConfig,
-    curr_scope: ReviewScope,
-    curr_config: GuardConfig,
+    reviewability_changes: ReviewabilityChangeDiagnosis | None,
     causes: list[str],
     seen_causes: set[str],
     details: list[str],
     seen_details: set[str],
 ) -> None:
-    """Attribute config-driven reviewability inclusion/exclusion of existing branch files."""
-    prior_changed = set(prior_scope.changed_files)
-    curr_changed = set(curr_scope.changed_files)
-    prior_reviewable = set(prior_scope.reviewable_files)
-    curr_reviewable = set(curr_scope.reviewable_files)
-    newly_reviewable = (curr_reviewable - prior_reviewable) & prior_changed
-    removed_reviewable = (prior_reviewable - curr_reviewable) & curr_changed
-    if not newly_reviewable and not removed_reviewable:
+    """Record scope-owner reviewability transition causes and details."""
+    if reviewability_changes is None or not reviewability_changes.changes:
         return
-    append_bounded_cause(causes, seen_causes, ".guard/config.json")
-    if newly_reviewable and "new_reviewable_files_in_prior_diff" not in seen_details:
-        seen_details.add("new_reviewable_files_in_prior_diff")
-        details.append("new_reviewable_files_in_prior_diff")
-    if removed_reviewable and "removed_reviewable_files_in_curr_diff" not in seen_details:
-        seen_details.add("removed_reviewable_files_in_curr_diff")
-        details.append("removed_reviewable_files_in_curr_diff")
-    for detail in _changed_reviewability_selector_details(prior_config, curr_config):
-        if detail not in seen_details:
-            seen_details.add(detail)
-            details.append(detail)
+    for path in sorted(reviewability_changes.changes):
+        change = reviewability_changes.changes[path]
+        for cause in change.causes:
+            append_bounded_cause(causes, seen_causes, cause)
+        for detail in change.details:
+            if detail and detail not in seen_details:
+                seen_details.add(detail)
+                details.append(detail)
 
 
 def diagnose_applicable_rule_transition(
@@ -700,6 +690,7 @@ def diagnose_applicable_rule_transition(
     curr_touched: Collection[str] = (),
     prior_module_files: Mapping[str, Collection[str]] | None = None,
     curr_module_files: Mapping[str, Collection[str]] | None = None,
+    reviewability_changes: ReviewabilityChangeDiagnosis | None = None,
     added: bool,
     manifest_changed: bool,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -744,17 +735,29 @@ def diagnose_applicable_rule_transition(
     other_declared_modules = {m["path"]: m for m in other_config.topology.get("modules", ())}
 
     effective_selector_changed = False
-    reviewability_changed = False
 
     def _attribute_reviewable_path(path: str) -> bool:
-        nonlocal reviewability_changed
         if path in diff_changed:
             _add_cause(path)
             return True
         if path in other_changed:
-            reviewability_changed = True
-            _add_cause(".guard/config.json")
-            return True
+            change = (
+                reviewability_changes.changes.get(path)
+                if reviewability_changes is not None
+                else None
+            )
+            if change is not None:
+                for cause in change.causes:
+                    _add_cause(cause)
+                for detail in change.details:
+                    _add_detail(detail)
+                return bool(change.causes)
+            _add_detail(
+                "new_reviewable_files_in_prior_diff"
+                if added
+                else "removed_reviewable_files_in_curr_diff"
+            )
+            return False
         return False
 
     def _attribute_module_files(module_path: str) -> bool:
@@ -765,9 +768,7 @@ def diagnose_applicable_rule_transition(
         for mod_file in mod_files:
             if mod_file in diff_reviewable and _attribute_reviewable_path(mod_file):
                 attributed = True
-                if len(causes) >= MAX_INVALIDATION_CAUSES and (
-                    not has_reviewability_overlap or reviewability_changed
-                ):
+                if len(causes) >= MAX_INVALIDATION_CAUSES and not has_reviewability_overlap:
                     break
         if not attributed:
             if active_declared_modules.get(module_path) != other_declared_modules.get(module_path):
@@ -800,10 +801,29 @@ def diagnose_applicable_rule_transition(
         tag_attributed = False
 
         if selector_changed:
+            if tag_ev.unrestricted:
+                ev_reviewable = active_scope.reviewable_files
+                ev_touched = active_sorted_touched
+            else:
+                ev_file_set = {
+                    path for path in tag_ev.file_paths if path in active_reviewable
+                }
+                ev_module_set = set(tag_ev.module_paths) | {
+                    path for path in tag_ev.file_paths if path in active_touched
+                }
+                for module_path in tag_ev.module_paths:
+                    ev_file_set.update(active_module_files.get(module_path, ()))
+                if ev_file_set:
+                    for module_path, mod_files in active_module_files.items():
+                        if ev_file_set.intersection(mod_files):
+                            ev_module_set.add(module_path)
+                ev_reviewable = tuple(sorted(ev_file_set))
+                ev_touched = tuple(sorted(ev_module_set))
+
             other_match = _match_scope_tag(
                 tag,
-                active_scope.reviewable_files,
-                active_sorted_touched,
+                ev_reviewable,
+                ev_touched,
                 other_config,
                 include_evidence=False,
                 declared_modules=other_declared_modules,
@@ -812,18 +832,50 @@ def diagnose_applicable_rule_transition(
                 effective_selector_changed = True
                 _add_cause(".guard/config.json")
                 tag_attributed = True
+            elif not tag_ev.unrestricted:
+                existing_ev_files = tuple(
+                    path for path in ev_reviewable if path not in diff_reviewable
+                )
+                existing_ev_file_set = set(existing_ev_files)
+                existing_ev_module_set = {
+                    module_path
+                    for module_path in tag_ev.module_paths
+                    if module_path not in diff_touched
+                } | {
+                    path
+                    for path in tag_ev.file_paths
+                    if path in active_touched and path not in diff_touched
+                }
+                if existing_ev_file_set:
+                    for module_path, mod_files in active_module_files.items():
+                        if module_path not in diff_touched and existing_ev_file_set.intersection(
+                            mod_files
+                        ):
+                            existing_ev_module_set.add(module_path)
+                existing_ev_modules = tuple(sorted(existing_ev_module_set))
+                if (existing_ev_files or existing_ev_modules) and _match_scope_tag(
+                    tag,
+                    existing_ev_files,
+                    existing_ev_modules,
+                    other_config,
+                    include_evidence=False,
+                    declared_modules=other_declared_modules,
+                ) is None:
+                    effective_selector_changed = True
+                    _add_cause(".guard/config.json")
+                    tag_attributed = True
 
         if tag_ev.file_paths:
             for path in tag_ev.file_paths:
                 if path in diff_reviewable:
+                    if len(causes) >= MAX_INVALIDATION_CAUSES and path not in other_changed:
+                        continue
                     if _attribute_reviewable_path(path):
                         tag_attributed = True
                 elif path in diff_touched:
                     if _attribute_module_files(path):
                         tag_attributed = True
-                if len(causes) >= MAX_INVALIDATION_CAUSES and (
-                    not has_reviewability_overlap or reviewability_changed
-                ):
+                if len(causes) >= MAX_INVALIDATION_CAUSES and not has_reviewability_overlap:
                     break
             if not tag_attributed:
                 for path in tag_ev.file_paths:
@@ -839,27 +891,17 @@ def diagnose_applicable_rule_transition(
                 if not _module_has_frontend_language(other_declared_modules.get(module_path)):
                     _add_cause(".guard/config.json")
                     tag_attributed = True
-                if len(causes) >= MAX_INVALIDATION_CAUSES and (
-                    not has_reviewability_overlap or reviewability_changed
-                ):
+                if len(causes) >= MAX_INVALIDATION_CAUSES and not has_reviewability_overlap:
                     break
 
         if tag_ev.unrestricted and not tag_attributed:
             for path in sorted(diff_reviewable):
+                if len(causes) >= MAX_INVALIDATION_CAUSES and path not in other_changed:
+                    continue
                 _attribute_reviewable_path(path)
-                if len(causes) >= MAX_INVALIDATION_CAUSES and (
-                    not has_reviewability_overlap or reviewability_changed
-                ):
+                if len(causes) >= MAX_INVALIDATION_CAUSES and not has_reviewability_overlap:
                     break
 
-    if reviewability_changed:
-        _add_detail(
-            "new_reviewable_files_in_prior_diff"
-            if added
-            else "removed_reviewable_files_in_curr_diff"
-        )
-        for detail in _changed_reviewability_selector_details(prior_config, curr_config):
-            _add_detail(detail)
     if effective_selector_changed:
         _add_detail("review_selector:rule_scope_globs")
     _add_detail(f"applicable_rules_changed:{rule.id}")
@@ -929,6 +971,7 @@ def diagnose_session_root_contract_invalidation(
     *,
     prior_module_files: Mapping[str, Collection[str]] | None = None,
     curr_module_files: Mapping[str, Collection[str]] | None = None,
+    reviewability_changes: ReviewabilityChangeDiagnosis | None = None,
 ) -> SessionContractInvalidation:
     """Identify exact paths and structured causes behind a session_contract_digest mismatch."""
     causes: list[str] = []
@@ -949,10 +992,7 @@ def diagnose_session_root_contract_invalidation(
         _add_detail(f"root_config:{key}")
 
     record_reviewability_invalidation(
-        prior_scope,
-        prior_config,
-        scope,
-        config,
+        reviewability_changes,
         causes,
         seen_causes,
         details,
@@ -1039,6 +1079,7 @@ def diagnose_session_root_contract_invalidation(
                 curr_touched=touched,
                 prior_module_files=resolved_prior_module_files,
                 curr_module_files=resolved_curr_module_files,
+                reviewability_changes=reviewability_changes,
                 added=added,
                 manifest_changed=manifest_changed,
             )

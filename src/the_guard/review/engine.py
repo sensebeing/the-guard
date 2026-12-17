@@ -46,9 +46,10 @@ from .repository import (
     _is_unchanged_rebuttal_round,
     collect_incremental_scope,
     collect_review_scope,
+    compute_review_contract_digest,
     contract_change_causes,
     current_branch_name,
-    compute_review_contract_digest,
+    diagnose_reviewability_changes,
     git_common_dir,
     load_review_session,
     load_valid_receipt,
@@ -235,6 +236,9 @@ def _evaluate_session_contract_invalidation(
                 revision=scope.head_sha,
                 module_files=curr_module_files,
             )
+            reviewability_changes = diagnose_reviewability_changes(
+                repo_root, prior_scope, prior_config, scope, config
+            )
         except (OSError, RuntimeError, ValueError, CalledProcessError):
             return SessionContractInvalidation(
                 causes=("contract_version_or_legacy",),
@@ -252,6 +256,7 @@ def _evaluate_session_contract_invalidation(
             touched,
             prior_module_files=prior_module_files,
             curr_module_files=curr_module_files,
+            reviewability_changes=reviewability_changes,
         )
 
     if not receipt_contract_changed:
@@ -284,6 +289,15 @@ def _evaluate_session_contract_invalidation(
             revision=scope.head_sha,
             module_files=curr_module_files,
         )
+        reviewability_changes = diagnose_reviewability_changes(
+            repo_root,
+            prior_scope,
+            prior_config,
+            scope,
+            config,
+            prior_base_config=prior_base_config,
+            curr_base_config=curr_base_config,
+        )
     except (OSError, RuntimeError, ValueError, CalledProcessError):
         # An unavailable historical contract cannot establish safe continuation.
         return SessionContractInvalidation(
@@ -305,10 +319,7 @@ def _evaluate_session_contract_invalidation(
             details.append(tag)
 
     record_reviewability_invalidation(
-        prior_scope,
-        prior_config,
-        scope,
-        config,
+        reviewability_changes,
         causes,
         seen_causes,
         details,
@@ -374,6 +385,7 @@ def _evaluate_session_contract_invalidation(
                 curr_touched=touched,
                 prior_module_files=prior_module_files,
                 curr_module_files=curr_module_files,
+                reviewability_changes=reviewability_changes,
                 added=added,
                 manifest_changed=False,
             )
