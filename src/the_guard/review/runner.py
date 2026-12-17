@@ -722,6 +722,7 @@ def _invoke_provider(
     effort: str = "",
     allowed_rule_ids: Sequence[str] | None = None,
     contract_change_causes: tuple[str, ...] = (),
+    contract_change_details: tuple[str, ...] = (),
 ) -> tuple[ReviewOutput, str, str]:
     schema_str = json.dumps(build_review_output_schema(allowed_rule_ids), separators=(",", ":"))
     child_env = _build_provider_env(env)
@@ -746,6 +747,7 @@ def _invoke_provider(
         model=model,
         effort=effort,
         contract_change_causes=contract_change_causes,
+        contract_change_details=contract_change_details,
         env=env,
     )
     initial_session_id = (

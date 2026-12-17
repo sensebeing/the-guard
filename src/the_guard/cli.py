@@ -173,6 +173,16 @@ def _publish_check_github_review(
     )
 
 
+def _should_trigger_delegated_auto_update(values: list[str]) -> bool:
+    command = values[0] if values else ""
+    if command == "status":
+        return False
+    if command in {"review", "check-push", "probe"}:
+        sub_values = values[1:] if command == "review" else values
+        return should_update_after_review(sub_values, 0)
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     values = list(sys.argv[1:] if argv is None else argv)
     command = values[0] if values else ""
@@ -186,15 +196,14 @@ def main(argv: list[str] | None = None) -> int:
                 home_dir=_extract_optional_path(values, "--home-dir"),
                 state_dir=_extract_optional_path(values, "--state-dir"),
                 gemini_dir=_extract_optional_path(values, "--gemini-dir"),
+                trigger_auto_update=_should_trigger_delegated_auto_update(values),
             )
             if delegated_code is not None:
                 return delegated_code
         if command in {"review", "check-push", "probe"}:
             sub_values = values[1:] if command == "review" else values
             code = review_main(sub_values, _from_root_cli=True)
-            should_trigger_auto_update = should_update_after_review(
-                sub_values[0] if sub_values else "", code
-            )
+            should_trigger_auto_update = should_update_after_review(sub_values, code)
             return code
         parser = build_parser()
         args = parser.parse_args(values)

@@ -22,8 +22,8 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
 - `finding` defines the static diagnostic contract. `git_helpers` owns Git subprocess repository
   isolation, batched tree and blob reads (`BaseFileReader` + `tree_entries_map`), batched snapshot
   symlink resolution (`resolve_revision_symlinks`, resolving `120000` link targets without reading
-  regular-file bodies), batched safe snapshot reads (`read_repository_files_batch`), stable
-  patch-ID streaming, local-vs-origin branch staleness checks (`local_branch_behind_origin`),
+  regular-file bodies), batched safe snapshot reads (`read_repository_files_batch`), disk-free stable
+  patch-ID streaming (draining producer stderr in bounded memory without temp files), local-vs-origin branch staleness checks (`local_branch_behind_origin`),
   lossless NUL-delimited `.gitignore`-aware worktree file listing (`list_worktree_files`, failing
   closed on Git listing errors inside confirmed worktrees) and byte-exact subprocess reads
   (`git_stdout_bytes`), and
@@ -57,11 +57,19 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   `the-guard check` for deterministic checks), and publication. `repository` owns Git scope, patch identity, receipt carry-forward and
   fsmonitor-isolated snapshot Git calls. `documents` owns review document inventory and binding
   blueprint selection, batching regular-file reads and following safe snapshot symlinks.
-  `session` owns scoped contract hashes, rule scope projection and local evidence persistence.
-  `provider` owns CLI discovery, priority and cooldowns. `runner` owns process execution, stdin prompt
-  delivery and provider stream decoding. `prompt` owns snapshot-bound instructions, individual
-  blueprint revision indexes, and directory inspection commands for eligible bulk deletions.
-  `engine` composes review and continuation. These modules do not implement product policy semantics.
+  `session` owns scoped contract hashes, rule scope projection, session contract invalidation
+  diagnostics (`SessionContractInvalidation`, `diagnose_session_root_contract_invalidation`,
+  `evaluate_session_config_invalidation`), and local evidence persistence.
+  `provider` owns CLI discovery, priority, read-only candidate resolution (inspecting config,
+  binaries, and credentials without launching provider subprocesses or creating config directories),
+  and cooldowns. `runner`
+  owns process execution, stdin prompt delivery and provider stream decoding. `prompt` owns
+  snapshot-bound instructions, individual blueprint revision indexes, exact per-item budget-omission
+  attribution on `_PriorModuleContextUnavailable`, and directory inspection
+  commands for eligible bulk deletions. `engine` composes snapshot-bound read-only planning
+  (`plan_architecture_review` / `ReviewPlan`, evaluating deterministic topology and contract-drift
+  checks before exemption, receipt reuse, or provider selection) with review execution and continuation. These modules
+  do not implement product policy semantics.
 - `init`, `distill`, `hooks` and CLI modules compose those APIs for user workflows. The managed
   `pre-push` hook resolves the push worktree before clearing repository selectors such as
   `GIT_DIR` using the list from `git_helpers`. It finds `guard` on `PATH` or falls back to
@@ -143,8 +151,19 @@ All providers receive prompts on stdin and default to `high` effort. Agy receive
 `-c core.fsmonitor=false`, so a wedged worktree fsmonitor cannot stall review. Full runs record the
 objective cause in bounded run metadata as `full_review_reason`: `force`, `no_prior_session`,
 `contract_changed`, `no_incremental_delta`, `provider_changed`, `missing_session_id` or
-`resume_failed`. Contract invalidation records up to five changed paths relevant to the branch
-contract in `contract_change_causes`. Run metadata and `index.jsonl` record `prompt_bytes`
+`resume_failed`. Session contract invalidation records up to five exact triggering paths in
+`contract_change_causes` and structured semantic tags (such as `root_config:<key>`, `root_doc:<path>`,
+`review_selector:<key>`, `non_owned_module:<path>`, `non_owned_rule:<key>`, `rule_detail:<id>`,
+`applicable_rules_changed:<id>`, `upstream_base_config`, `new_reviewable_files_in_prior_diff`,
+`new_blueprints_under_config`, `legacy_session_missing_digest`, `prior_contract_unavailable`, or
+`prompt_context:<message>`) in `contract_change_details` (omitted when empty), without blaming
+unrelated touched blueprints or module boundary docs; `repository.contract_change_causes` remains
+the receipt-level diagnostic helper. `guard review --plan [--json]` (and `plan_architecture_review`)
+runs the same decision pipeline read-only—checking committed-snapshot static gates, exemptions,
+receipt reuse, session invalidation, branch deltas, incremental prompt construction, and read-only
+provider selection (including in-memory `--reprobe` simulation and matching unavailable-provider
+errors) with zero LLM calls, zero provider binary launches, zero temp-file writes, and zero
+local or delegated auto-update triggers—and rejects `--github-pr`. Run metadata and `index.jsonl` record `prompt_bytes`
 and the selected `model` and `effort` when set. Log retention protects the ten newest runs
 globally, including runs from deleted worktrees, and up to four runs per active worktree
 within seven days of the newest run. Other runs fill the remaining slots in the 30-run
@@ -178,7 +197,7 @@ A same-patch rebase (including mechanical `.guard/config.json` rebases with sema
 branch deltas) with updated touched boundaries, architecture blueprints, touched/one-hop-neighbour
 `role` prose, or upstream applicable policy rule details resumes when the verified session can
 inspect the bounded delta without exceeding the 8,000-character rule-diff limit or document budget
-(failing closed to a full review with `contract_change_causes` otherwise). Both full and
+(failing closed to a full review with exact `contract_change_causes` and `contract_change_details` otherwise). Both full and
 incremental prompts enforce High-Signal Blocking tiering (separating hard-blocking defects from
 non-blocking suggestions); incremental prompts add anti-escalation guardrails and, when continuing
 from a prior `GO` round, a prior-`GO` scope guardrail keeping untouched approved code settled. The

@@ -755,6 +755,7 @@ def maybe_delegate_to_checkout(
     argv: list[str], *, active_repo_root: str | Path | None = None,
     home_dir: str | Path | None = None, state_dir: str | Path | None = None,
     gemini_dir: str | Path | None = None, env: dict[str, str] | None = None,
+    trigger_auto_update: bool = True,
 ) -> int | None:
     if not argv or argv[0] == "self-update" or any(
         value == "--checkout-dir" or value.startswith("--checkout-dir=") for value in argv
@@ -776,7 +777,7 @@ def maybe_delegate_to_checkout(
         "THE_GUARD_DELEGATED": "1",
     }
     proc = subprocess.run([sys.executable, "-m", "the_guard.cli", *argv], env=child_env, check=False)
-    if argv[0] != "status":
+    if trigger_auto_update and argv[0] != "status":
         maybe_trigger_background_auto_update(
             active_repo_root=active_repo_root, home_dir=resolved_home, state_dir=state_dir,
             gemini_dir=gemini_dir, env=eff_env,

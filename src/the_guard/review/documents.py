@@ -155,17 +155,26 @@ def is_architecture_contract(path: str, config: GuardConfig) -> bool:
 
 
 def _declared_module_owners(
-    paths: Iterable[str], declared_paths: list[str], config: GuardConfig
+    paths: Iterable[str],
+    declared_paths: list[str],
+    config: GuardConfig,
+    *,
+    module_files: dict[str, set[str]] | None = None,
 ) -> set[str]:
     owners: set[str] = set()
     for path in paths:
         owner = owner_module(path, declared_paths)
         if owner is not None:
             owners.add(owner)
+            if module_files is not None:
+                module_files.setdefault(owner, set()).add(path)
             continue
         parts = PurePosixPath(path).parts
         if len(parts) >= 2 and parts[0] in config.module_doc_roots:
-            owners.add("/".join(parts[:2]))
+            inferred = "/".join(parts[:2])
+            owners.add(inferred)
+            if module_files is not None:
+                module_files.setdefault(inferred, set()).add(path)
     return owners
 
 
@@ -179,6 +188,7 @@ def _boundary_alias_owners(
     tree_entries: dict[str, tuple[str, str]] | None = None,
     extra_symlink_paths: Iterable[str] = (),
     symlink_chains: dict[str, tuple[str, ...]] | None = None,
+    module_files: dict[str, set[str]] | None = None,
 ) -> set[str]:
     """Bind modules whose boundary documents or symlink targets are reviewed paths."""
     module_boundaries = {
@@ -214,8 +224,11 @@ def _boundary_alias_owners(
         for path in boundary_paths:
             if path in chains:
                 aliases.update(chains[path])
-        if aliases & changed_paths:
+        matched = aliases & changed_paths
+        if matched:
             owners.add(module)
+            if module_files is not None:
+                module_files.setdefault(module, set()).update(matched)
     return owners
 
 
@@ -246,17 +259,21 @@ def resolve_scope_modules(
     snapshot_modes: dict[str, str] | None = None,
     tree_entries: dict[str, tuple[str, str]] | None = None,
     symlink_chains: dict[str, tuple[str, ...]] | None = None,
+    module_files: dict[str, set[str]] | None = None,
 ) -> tuple[set[str], set[str], set[str]]:
     """Resolve reviewed files onto the touched module set and its one-hop neighbours.
 
-    `snapshot_modes`, `tree_entries`, and `symlink_chains` optionally collect the batched
-    document inventory and resolved symlink chains so callers reuse modes, blob OIDs, and
-    alias resolutions without repeating `git ls-tree` or `git cat-file`.
+    `snapshot_modes`, `tree_entries`, `symlink_chains`, and `module_files` optionally
+    collect the batched document inventory, resolved symlink chains, and contributing
+    reviewable paths per touched module so callers reuse snapshot resolution without
+    repeating `git ls-tree` or reconstructing ownership.
     """
     rev = revision or scope.head_sha
     declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
     changed_paths = set(scope.reviewable_files)
-    touched = _declared_module_owners(changed_paths, list(declared_modules), config)
+    touched = _declared_module_owners(
+        changed_paths, list(declared_modules), config, module_files=module_files
+    )
     modes = snapshot_modes if snapshot_modes is not None else {}
     candidates = contract_document_paths(config)
     for module in touched:
@@ -278,6 +295,7 @@ def resolve_scope_modules(
             tree_entries=entries,
             extra_symlink_paths=candidates,
             symlink_chains=symlink_chains,
+            module_files=module_files,
         )
     )
     upstream, downstream = resolve_module_neighbours(touched, declared_modules)
@@ -326,19 +344,41 @@ def resolved_contract_paths(
     return resolved_document_paths(root, revision, paths)
 
 
-def resolved_document_paths(root: Path, revision: str, paths: Iterable[str]) -> set[str]:
+def resolved_document_aliases(
+    root: Path,
+    revision: str,
+    paths: Iterable[str],
+    *,
+    tree_entries: dict[str, tuple[str, str]] | None = None,
+    symlink_chains: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, set[str]]:
+    """Map each candidate path to itself plus any safe snapshot symlink chain targets in one batch."""
     path_set = set(paths)
+    aliases: dict[str, set[str]] = {path: {path} for path in path_set}
     if not path_set:
-        return path_set
-    entries = _tree_entries(root, path_set, revision)
-    symlink_paths = [path for path, (mode, _) in entries.items() if mode == "120000"]
+        return aliases
+    fetched = _tree_entries(root, path_set, revision)
+    entries = tree_entries if tree_entries is not None else {}
+    entries.update(fetched)
+    symlink_paths = [
+        path for path in path_set if entries.get(path, (None,))[0] == "120000"
+    ]
     if symlink_paths:
         chains = resolve_revision_symlinks(
             root, symlink_paths, revision=revision, tree_entries=entries
         )
-        for chain in chains.values():
-            path_set.update(chain)
-    return path_set
+        if symlink_chains is not None:
+            symlink_chains.update(chains)
+        for path, chain in chains.items():
+            aliases.setdefault(path, {path}).update(chain)
+    return aliases
+
+
+def resolved_document_paths(root: Path, revision: str, paths: Iterable[str]) -> set[str]:
+    resolved: set[str] = set()
+    for alias_set in resolved_document_aliases(root, revision, paths).values():
+        resolved.update(alias_set)
+    return resolved
 
 
 def changed_document_paths(

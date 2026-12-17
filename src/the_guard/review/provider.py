@@ -40,13 +40,34 @@ from .session import (
 ISOLATED_CODEX_HOME_MAX_AGE_SECONDS = 24 * 3600
 
 
-def _config_file_path(repo_root: Path, env: dict[str, str] | None = None) -> Path:
+def _directory_is_usable(directory: Path) -> bool:
+    """Match mkdir(parents=True, exist_ok=True) reachability without mutating disk."""
+    if directory.is_dir():
+        return True
+    if directory.exists():
+        return False
+    current = directory.parent
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+    return current.is_dir() and os.access(current, os.W_OK | os.X_OK)
+
+
+def _config_file_path(
+    repo_root: Path, env: dict[str, str] | None = None, *, create_parent: bool = True
+) -> Path:
     eff_env = dict(os.environ if env is None else env)
     override = eff_env.get("THE_GUARD_REVIEW_CONFIG", "").strip()
     if override:
         return Path(override)
     home = Path(eff_env.get("HOME", str(Path.home())))
     candidate = home / ".config" / "the-guard" / "review-agent.json"
+    if not create_parent:
+        if candidate.is_file() or _directory_is_usable(candidate.parent):
+            return candidate
+        return git_common_dir(repo_root) / "the-guard-review-agent.json"
     try:
         candidate.parent.mkdir(parents=True, exist_ok=True)
         return candidate
@@ -531,6 +552,8 @@ def _probe_provider_config(
     env: dict[str, str],
     priority_order: list[str] | None = None,
     provider_models: dict[str, dict[str, str]] | None = None,
+    *,
+    verify_binaries: bool = True,
 ) -> dict[str, Any]:
     order = _normalize_priority_order(
         existing.get("priority_order") if priority_order is None else priority_order
@@ -549,7 +572,7 @@ def _probe_provider_config(
         if (
             binary
             and _has_provider_credentials(provider, env)
-            and _verify_binary_runs(binary, env)
+            and (not verify_binaries or _verify_binary_runs(binary, env))
         ):
             available.append(provider)
             binaries[provider] = binary
@@ -583,10 +606,11 @@ def resolve_provider_order(
     explicit_provider: str | None = None,
     reprobe: bool = False,
     env: dict[str, str] | None = None,
+    read_only: bool = False,
 ) -> tuple[list[tuple[str, str]], dict[str, Any]]:
     eff_env = dict(os.environ if env is None else env)
     forced = (explicit_provider or eff_env.get("THE_GUARD_REVIEW_PROVIDER", "")).strip()
-    cfg_path = _config_file_path(repo_root, eff_env)
+    cfg_path = _config_file_path(repo_root, eff_env, create_parent=not read_only)
 
     payload = _load_config(cfg_path)
     priority = _normalize_priority_order(payload.get("priority_order"))
@@ -601,8 +625,8 @@ def resolve_provider_order(
                 ordered.append((prov, bin_path))
     if not ordered:
         payload = (
-            _probe_provider_config(payload, eff_env)
-            if forced
+            _probe_provider_config(payload, eff_env, verify_binaries=not read_only)
+            if (forced or read_only)
             else probe_environment(repo_root, eff_env)
         )
         binaries = _provider_binaries(payload)

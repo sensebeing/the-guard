@@ -190,7 +190,9 @@ class AutoUpdateTests(unittest.TestCase):
             review_trigger.assert_not_called()
 
             self.assertEqual(review_cli.main(argv), 0)
-            review_delegate.assert_called_once_with(["review", *argv], active_repo_root=root)
+            review_delegate.assert_called_once_with(
+                ["review", *argv], active_repo_root=root, trigger_auto_update=True
+            )
             review_trigger.assert_called_once_with(active_repo_root=root)
 
     def test_review_cli_can_run_as_a_module(self) -> None:

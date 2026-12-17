@@ -16,15 +16,17 @@ from typing import Any
 from ..config import GuardConfig, load_config
 from ..git_helpers import clean_git_env
 from ..policy import Policy, load_policy
+from ..topology import check_contract_drift, run_topology_guard
 from .contract import ReviewOutput, ReviewScope, validate_review_output
 from .documents import (
     effective_task_blueprint_paths,
     merge_task_blueprint_anchors,
     resolve_scope_modules,
-    resolved_document_paths,
+    resolved_document_aliases,
 )
 from .prompt import (
     _PriorModuleContextUnavailable,
+    _ReviewSnapshotContext,
     _sanitize_reviewer_note,
     _snapshot_context,
     build_incremental_review_prompt,
@@ -44,13 +46,15 @@ from .repository import (
     _is_unchanged_rebuttal_round,
     collect_incremental_scope,
     collect_review_scope,
+    compute_review_contract_digest,
     contract_change_causes,
     current_branch_name,
-    compute_review_contract_digest,
+    diagnose_reviewability_changes,
     git_common_dir,
     load_review_session,
     load_valid_receipt,
     previous_review_scope,
+    resolve_commit_sha,
     resolve_or_carry_forward_receipt,
     review_anchor_session,
     save_receipt,
@@ -66,11 +70,74 @@ from .session import (
     ReviewResult,
     ReviewRunLogger,
     ReviewSessionState,
-    applicable_policy_rules,
+    SessionContractInvalidation,
+    append_bounded_cause,
+    applicable_policy_rule_evidence,
     compute_session_contract_digest,
+    diagnose_applicable_rule_transition,
+    diagnose_session_root_contract_invalidation,
+    evaluate_session_config_invalidation,
     is_valid_codex_home_key,
-    session_config_invalidated,
+    record_reviewability_invalidation,
 )
+
+
+@dataclass(frozen=True)
+class SnapshotPreflight:
+    """Immutable snapshot-bound scope, contract, and deterministic check result."""
+
+    scope: ReviewScope
+    config: GuardConfig
+    policy: Policy
+    main_branch: str
+    static_findings: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class ReviewPlan:
+    """Read-only execution plan describing how the next review will run."""
+
+    mode: str
+    full_review_reason: str
+    contract_change_causes: tuple[str, ...]
+    contract_change_details: tuple[str, ...]
+    will_fallback_from_prior_session: bool
+    provider: str
+    prior_provider: str
+    prior_head_sha: str
+    head_sha: str
+    merge_base: str
+    patch_digest: str
+    reviewable_file_count: int
+    incremental_file_count: int
+    static_findings: tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PreparedReview:
+    """Shared decision pipeline output consumed by both planning and execution."""
+
+    plan: ReviewPlan
+    scope: ReviewScope
+    contract_config: GuardConfig | None = None
+    policy: Policy | None = None
+    allowed_rule_ids: tuple[str, ...] = ()
+    current_contract_digest: str = ""
+    current_session_contract_digest: str = ""
+    branch: str = ""
+    stored_session: ReviewSessionState | None = None
+    prior_session: ReviewSessionState | None = None
+    inc_scope: Any = None
+    inc_prompt: str | None = None
+    snapshot_context: _ReviewSnapshotContext | None = None
+    initial_reviewed_sha: str = ""
+    existing_receipt: dict[str, Any] | None = None
+    change_causes: tuple[str, ...] = ()
+    change_details: tuple[str, ...] = ()
+    force_bypassed_evidence: bool = False
+    forced_provider: str = ""
+    candidates: tuple[tuple[str, str], ...] = ()
+    config_payload: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -122,7 +189,7 @@ def _provider_review_plan(
     )
 
 
-def _session_contract_changed(
+def _evaluate_session_contract_invalidation(
     repo_root: Path,
     scope: ReviewScope,
     config: GuardConfig,
@@ -131,18 +198,70 @@ def _session_contract_changed(
     *,
     session_contract_digest: str,
     receipt_contract_changed: bool,
-) -> bool:
+) -> SessionContractInvalidation:
     if prior_session is None:
-        return False
+        return SessionContractInvalidation()
     if not prior_session.session_contract_digest:
-        return receipt_contract_changed
-    if prior_session.session_contract_digest != session_contract_digest:
-        return True
-    if not receipt_contract_changed:
-        return False
+        if not receipt_contract_changed:
+            return SessionContractInvalidation()
+        return SessionContractInvalidation(
+            causes=contract_change_causes(
+                repo_root, scope, prior_session.context_head_sha, config, policy,
+            ),
+            details=("legacy_session_missing_digest",),
+        )
 
     prior_head = prior_session.context_head_sha
     prior_merge_base = prior_session.context_merge_base
+
+    if prior_session.session_contract_digest != session_contract_digest:
+        try:
+            prior_scope, prior_config = previous_review_scope(repo_root, prior_session)
+            prior_policy = load_policy(
+                repo_root, revision=prior_head, config=prior_config
+            )
+            prior_module_files: dict[str, set[str]] = {}
+            curr_module_files: dict[str, set[str]] = {}
+            prior_touched, _, _ = resolve_scope_modules(
+                repo_root,
+                prior_scope,
+                prior_config,
+                revision=prior_head,
+                module_files=prior_module_files,
+            )
+            touched, _, _ = resolve_scope_modules(
+                repo_root,
+                scope,
+                config,
+                revision=scope.head_sha,
+                module_files=curr_module_files,
+            )
+            reviewability_changes = diagnose_reviewability_changes(
+                repo_root, prior_scope, prior_config, scope, config
+            )
+        except (OSError, RuntimeError, ValueError, CalledProcessError):
+            return SessionContractInvalidation(
+                causes=("contract_version_or_legacy",),
+                details=("prior_contract_unavailable",),
+            )
+        return diagnose_session_root_contract_invalidation(
+            repo_root,
+            prior_scope,
+            prior_config,
+            prior_policy,
+            prior_touched,
+            scope,
+            config,
+            policy,
+            touched,
+            prior_module_files=prior_module_files,
+            curr_module_files=curr_module_files,
+            reviewability_changes=reviewability_changes,
+        )
+
+    if not receipt_contract_changed:
+        return SessionContractInvalidation()
+
     try:
         prior_scope, prior_config = previous_review_scope(repo_root, prior_session)
         prior_policy = load_policy(
@@ -154,19 +273,59 @@ def _session_contract_changed(
         curr_base_config = load_config(
             repo_root, revision=scope.merge_base, allow_historical=True
         )
+        prior_module_files = {}
+        curr_module_files = {}
         prior_touched, prior_upstream, prior_downstream = resolve_scope_modules(
-            repo_root, prior_scope, prior_config, revision=prior_head
+            repo_root,
+            prior_scope,
+            prior_config,
+            revision=prior_head,
+            module_files=prior_module_files,
         )
         touched, upstream, downstream = resolve_scope_modules(
-            repo_root, scope, config, revision=scope.head_sha
+            repo_root,
+            scope,
+            config,
+            revision=scope.head_sha,
+            module_files=curr_module_files,
+        )
+        reviewability_changes = diagnose_reviewability_changes(
+            repo_root,
+            prior_scope,
+            prior_config,
+            scope,
+            config,
+            prior_base_config=prior_base_config,
+            curr_base_config=curr_base_config,
         )
     except (OSError, RuntimeError, ValueError, CalledProcessError):
         # An unavailable historical contract cannot establish safe continuation.
-        return True
+        return SessionContractInvalidation(
+            causes=("contract_version_or_legacy",),
+            details=("prior_contract_unavailable",),
+        )
 
-    prior_changed = set(prior_scope.changed_files)
-    if (set(scope.reviewable_files) - set(prior_scope.reviewable_files)) & prior_changed:
-        return True
+    causes: list[str] = []
+    seen_causes: set[str] = set()
+    details: list[str] = []
+    seen_details: set[str] = set()
+
+    def _add_cause(path: str) -> bool:
+        return append_bounded_cause(causes, seen_causes, path)
+
+    def _add_detail(tag: str) -> None:
+        if tag and tag not in seen_details:
+            seen_details.add(tag)
+            details.append(tag)
+
+    record_reviewability_invalidation(
+        reviewability_changes,
+        causes,
+        seen_causes,
+        details,
+        seen_details,
+    )
+
     pinned_anchors = merge_task_blueprint_anchors(
         prior_session.task_blueprint_anchors, scope.task_blueprint_anchors
     )
@@ -182,38 +341,84 @@ def _session_contract_changed(
             )
         )
     except (OSError, RuntimeError, ValueError, CalledProcessError):
-        return True
-    if curr_blueprints - curr_under_prior_config:
-        return True
+        _add_detail("prior_contract_unavailable")
+        if not causes:
+            _add_cause("contract_version_or_legacy")
+    else:
+        if curr_blueprints - curr_under_prior_config:
+            _add_cause(".guard/config.json")
+            _add_detail("new_blueprints_under_config")
 
     same_merge_base = prior_merge_base == scope.merge_base
     curr_applicable = {
-        rule.id: rule
-        for rule in applicable_policy_rules(
+        rule.id: (rule, ev)
+        for rule, ev in applicable_policy_rule_evidence(
             policy, scope, config, touched,
             repo_root=repo_root, revision=scope.head_sha,
         )
     }
     prior_applicable = {
-        rule.id: rule
-        for rule in applicable_policy_rules(
+        rule.id: (rule, ev)
+        for rule, ev in applicable_policy_rule_evidence(
             prior_policy, prior_scope, prior_config, prior_touched,
             repo_root=repo_root, revision=prior_head,
         )
     }
     changed_branch_files = set(scope.changed_files)
-    for rule_id, curr_rule in curr_applicable.items():
-        prior_rule = prior_applicable.get(rule_id)
-        if prior_rule is None:
-            return True
+    changed_detail_rules: list[tuple[str, Any]] = []
+    for rule_id in sorted(prior_applicable.keys() | curr_applicable.keys()):
+        prior_entry = prior_applicable.get(rule_id)
+        curr_entry = curr_applicable.get(rule_id)
+        if prior_entry is None or curr_entry is None:
+            added = curr_entry is not None
+            entry = curr_entry if added else prior_entry
+            assert entry is not None
+            rule_obj, rule_ev = entry
+            trans_causes, trans_details = diagnose_applicable_rule_transition(
+                rule_obj,
+                rule_ev,
+                prior_config=prior_config,
+                curr_config=config,
+                prior_scope=prior_scope,
+                curr_scope=scope,
+                prior_touched=prior_touched,
+                curr_touched=touched,
+                prior_module_files=prior_module_files,
+                curr_module_files=curr_module_files,
+                reviewability_changes=reviewability_changes,
+                added=added,
+                manifest_changed=False,
+            )
+            for path in trans_causes:
+                if _add_cause(path):
+                    break
+            for tag in trans_details:
+                _add_detail(tag)
+            continue
+        prior_rule, _ = prior_entry
+        curr_rule, _ = curr_entry
         if prior_rule.detail_body != curr_rule.detail_body:
+            changed_detail_rules.append((rule_id, curr_rule))
+
+    if changed_detail_rules:
+        detail_aliases = (
+            {}
+            if same_merge_base
+            else resolved_document_aliases(
+                repo_root,
+                scope.head_sha,
+                {rule.details for _, rule in changed_detail_rules if rule.details},
+            )
+        )
+        for rule_id, curr_rule in changed_detail_rules:
             if same_merge_base or (
-                resolved_document_paths(repo_root, scope.head_sha, {curr_rule.details})
+                detail_aliases.get(curr_rule.details, {curr_rule.details})
                 & changed_branch_files
             ):
-                return True
+                _add_cause(curr_rule.details)
+                _add_detail(f"rule_detail:{rule_id}")
 
-    return session_config_invalidated(
+    config_invalidation = evaluate_session_config_invalidation(
         prior_base_config,
         prior_config,
         curr_base_config,
@@ -223,6 +428,462 @@ def _session_contract_changed(
         upstream=upstream | prior_upstream,
         downstream=downstream | prior_downstream,
         same_merge_base=same_merge_base,
+    )
+    for cause in config_invalidation.causes:
+        _add_cause(cause)
+    for detail in config_invalidation.details:
+        _add_detail(detail)
+
+    if not causes and not details:
+        return SessionContractInvalidation()
+    return SessionContractInvalidation(
+        causes=tuple(causes) if causes else ("contract_version_or_legacy",),
+        details=tuple(details),
+    )
+
+
+def _prompt_context_invalidation(
+    exc: _PriorModuleContextUnavailable,
+) -> SessionContractInvalidation:
+    message = str(exc).strip() or "unavailable"
+    causes = tuple(exc.causes[:5]) if exc.causes else ("prompt_context",)
+    return SessionContractInvalidation(
+        causes=causes,
+        details=(f"prompt_context:{message}",),
+    )
+
+
+def _format_contract_invalidation_notice(
+    causes: tuple[str, ...], details: tuple[str, ...]
+) -> str:
+    causes_text = ", ".join(causes)
+    if details and details != causes:
+        return f"[arch-review] review contract changed: {causes_text} ({', '.join(details)})"
+    return f"[arch-review] review contract changed: {causes_text}"
+
+
+def _resolve_review_target(
+    repo_root: Path,
+    *,
+    head_ref: str = "HEAD",
+    main_branch: str | None = None,
+    scope: ReviewScope | None = None,
+    config: GuardConfig | None = None,
+) -> tuple[ReviewScope, GuardConfig, str]:
+    """Resolve target ref once to an immutable SHA and load its committed config and scope.
+
+    Preloaded ``config`` is reused only when paired with a snapshot-bound ``scope``.
+    """
+    if scope is not None:
+        contract_config = (
+            config
+            if config is not None
+            else load_config(repo_root, revision=scope.head_sha)
+        )
+        return scope, contract_config, main_branch or contract_config.main_branch
+    head_sha = resolve_commit_sha(repo_root, head_ref)
+    contract_config = load_config(repo_root, revision=head_sha)
+    eff_main_branch = main_branch or contract_config.main_branch
+    resolved_scope = collect_review_scope(
+        repo_root,
+        main_branch=eff_main_branch,
+        head_ref=head_sha,
+        config=contract_config,
+    )
+    return resolved_scope, contract_config, eff_main_branch
+
+
+def evaluate_snapshot_preflight(
+    repo_root: Path,
+    *,
+    head_ref: str = "HEAD",
+    main_branch: str | None = None,
+    scope: ReviewScope | None = None,
+    config: GuardConfig | None = None,
+    policy: Policy | None = None,
+) -> SnapshotPreflight:
+    """Single owner for snapshot-bound scope, policy, and deterministic static checks."""
+    snapshot_bound = scope is not None
+    resolved_scope, contract_config, eff_main_branch = _resolve_review_target(
+        repo_root,
+        head_ref=head_ref,
+        main_branch=main_branch,
+        scope=scope,
+        config=config,
+    )
+    eff_policy = (
+        policy
+        if snapshot_bound and policy is not None
+        else load_policy(repo_root, revision=resolved_scope.head_sha, config=contract_config)
+    )
+    static_findings = tuple([
+        *run_topology_guard(
+            repo_root,
+            list(resolved_scope.changed_files),
+            base=resolved_scope.merge_base,
+            config=contract_config,
+            revision=resolved_scope.head_sha,
+        ),
+        *check_contract_drift(
+            repo_root,
+            list(resolved_scope.changed_files),
+            base=resolved_scope.merge_base,
+            config=contract_config,
+            revision=resolved_scope.head_sha,
+        ),
+    ])
+    return SnapshotPreflight(
+        scope=resolved_scope,
+        config=contract_config,
+        policy=eff_policy,
+        main_branch=eff_main_branch,
+        static_findings=static_findings,
+    )
+
+
+def _prepare_review_execution(
+    repo_root: Path,
+    *,
+    scope: ReviewScope | None = None,
+    config: GuardConfig | None = None,
+    policy: Policy | None = None,
+    main_branch: str | None = None,
+    explicit_provider: str | None = None,
+    reprobe: bool = False,
+    force: bool = False,
+    reviewer_note: str = "",
+    env: dict[str, str],
+    persist_receipt: bool,
+    read_only_providers: bool,
+    need_snapshot_context: bool,
+    resolve_providers: bool,
+) -> _PreparedReview:
+    eff_note = _sanitize_reviewer_note(reviewer_note)
+    snapshot_bound = scope is not None
+    scope, contract_config, _ = _resolve_review_target(
+        repo_root,
+        main_branch=main_branch,
+        scope=scope,
+        config=config,
+    )
+
+    if scope.is_exempt:
+        return _PreparedReview(
+            plan=ReviewPlan(
+                mode="exempt",
+                full_review_reason="",
+                contract_change_causes=(),
+                contract_change_details=(),
+                will_fallback_from_prior_session=False,
+                provider="exempt",
+                prior_provider="",
+                prior_head_sha="",
+                head_sha=scope.head_sha,
+                merge_base=scope.merge_base,
+                patch_digest=scope.patch_digest,
+                reviewable_file_count=0,
+                incremental_file_count=0,
+            ),
+            scope=scope,
+        )
+
+    policy = (
+        policy
+        if snapshot_bound and policy is not None
+        else load_policy(repo_root, revision=scope.head_sha, config=contract_config)
+    )
+    allowed_rule_ids = tuple(rule.id for rule in policy.rules)
+    current_contract_digest = compute_review_contract_digest(
+        policy, contract_config, repo_root=repo_root, revision=scope.head_sha, scope=scope
+    )
+    current_session_contract_digest = compute_session_contract_digest(
+        policy, contract_config, repo_root=repo_root, revision=scope.head_sha, scope=scope
+    )
+    branch = current_branch_name(repo_root)
+    stored_session = (
+        None if branch == "HEAD" else load_review_session(repo_root, branch)
+    ) or _find_matching_prior_session(repo_root, scope, branch)
+    prior_session = stored_session
+    receipt_contract_changed = prior_session is not None and (
+        not prior_session.contract_digest or prior_session.contract_digest != current_contract_digest
+    )
+    if not force:
+        existing = resolve_or_carry_forward_receipt(
+            repo_root,
+            scope,
+            config=contract_config,
+            policy=policy,
+            contract_digest=current_contract_digest,
+            persist=persist_receipt,
+        )
+        if existing is not None:
+            return _PreparedReview(
+                plan=ReviewPlan(
+                    mode="reused",
+                    full_review_reason="",
+                    contract_change_causes=(),
+                    contract_change_details=(),
+                    will_fallback_from_prior_session=False,
+                    provider=str(existing.get("provider") or "unknown"),
+                    prior_provider=stored_session.provider if stored_session is not None else "",
+                    prior_head_sha=stored_session.last_head_sha if stored_session is not None else "",
+                    head_sha=scope.head_sha,
+                    merge_base=scope.merge_base,
+                    patch_digest=scope.patch_digest,
+                    reviewable_file_count=len(scope.reviewable_files),
+                    incremental_file_count=0,
+                ),
+                scope=scope,
+                contract_config=contract_config,
+                policy=policy,
+                allowed_rule_ids=allowed_rule_ids,
+                current_contract_digest=current_contract_digest,
+                current_session_contract_digest=current_session_contract_digest,
+                branch=branch,
+                stored_session=stored_session,
+                existing_receipt=existing,
+            )
+
+    invalidation = _evaluate_session_contract_invalidation(
+        repo_root, scope, contract_config, policy, prior_session,
+        session_contract_digest=current_session_contract_digest,
+        receipt_contract_changed=receipt_contract_changed,
+    )
+    change_causes: tuple[str, ...] = ()
+    change_details: tuple[str, ...] = ()
+    if invalidation.invalidated and prior_session is not None:
+        if not force:
+            change_causes = invalidation.causes
+            change_details = invalidation.details
+        prior_session = None
+
+    try:
+        branch_delta = _collect_branch_delta(
+            repo_root, scope, prior_session, config=contract_config
+        )
+    except RuntimeError:
+        branch_delta = None
+    inc_scope = branch_delta if (branch_delta is not None and branch_delta.has_changes) else None
+    same_branch_patch = branch_delta is not None and not branch_delta.has_changes
+    can_incremental = prior_session is not None and (
+        inc_scope is not None
+        or _is_unchanged_rebuttal_round(scope, prior_session, eff_note)
+        or _is_boundary_refresh_round(
+            repo_root, scope, prior_session,
+            receipt_contract_changed=receipt_contract_changed,
+            same_branch_patch=same_branch_patch,
+        )
+    )
+    force_bypassed_evidence = False
+    if force:
+        direct_receipt = load_valid_receipt(repo_root, scope.patch_digest)
+        has_direct_receipt = (
+            direct_receipt is not None
+            and direct_receipt.get("head_sha") == scope.head_sha
+            and direct_receipt.get("merge_base") == scope.merge_base
+            and direct_receipt.get("contract_digest") == current_contract_digest
+        )
+        force_bypassed_evidence = bool(
+            has_direct_receipt or (can_incremental and prior_session and prior_session.session_id)
+        )
+        prior_session = None
+        inc_scope = None
+        can_incremental = False
+
+    snapshot_context: _ReviewSnapshotContext | None = None
+    initial_reviewed_sha = ""
+    if need_snapshot_context or (can_incremental and prior_session is not None):
+        anchor_session = review_anchor_session(
+            repo_root, scope, stored_session, config=contract_config
+        )
+        initial_reviewed_sha = anchor_session.initial_head_sha if anchor_session else ""
+        snapshot_context = _snapshot_context(
+            repo_root,
+            scope,
+            config=contract_config,
+            reviewer_note=eff_note,
+            initial_reviewed_sha=initial_reviewed_sha,
+            prior_reviewed_sha=(
+                prior_session.last_head_sha
+                if prior_session
+                else anchor_session.last_head_sha if anchor_session else ""
+            ),
+            task_blueprint_anchors=anchor_session.task_blueprint_anchors if anchor_session else None,
+        )
+
+    inc_prompt = None
+    if can_incremental and prior_session is not None:
+        try:
+            inc_prompt = build_incremental_review_prompt(
+                repo_root,
+                scope,
+                prior_session,
+                inc_scope,
+                snapshot_context=snapshot_context,
+                receipt_contract_changed=receipt_contract_changed,
+                same_branch_patch=same_branch_patch,
+                reviewer_note=eff_note,
+                policy=policy,
+                config=contract_config,
+            )
+        except _PriorModuleContextUnavailable as exc:
+            if not force and not change_causes:
+                prompt_invalidation = _prompt_context_invalidation(exc)
+                change_causes = prompt_invalidation.causes
+                change_details = prompt_invalidation.details
+            prior_session = None
+            inc_scope = None
+
+    forced_provider = (explicit_provider or env.get("THE_GUARD_REVIEW_PROVIDER", "")).strip()
+    candidates: list[tuple[str, str]] = []
+    config_payload: dict[str, Any] | None = None
+    if resolve_providers:
+        candidates, config_payload = resolve_provider_order(
+            repo_root,
+            explicit_provider=explicit_provider,
+            reprobe=reprobe,
+            env=env,
+            read_only=read_only_providers,
+        )
+        if not candidates:
+            raise RuntimeError(
+                "No available architecture review CLI; check provider installation and credentials."
+            )
+        if not forced_provider and prior_session and prior_session.session_id and inc_prompt is not None:
+            candidates = sorted(
+                candidates, key=lambda candidate: candidate[0] != prior_session.provider
+            )
+
+    primary_provider = candidates[0][0] if candidates else ""
+    provider_plan = _provider_review_plan(
+        force=force,
+        stored_session=stored_session,
+        prior_session=prior_session,
+        inc_prompt=inc_prompt,
+        provider=primary_provider,
+    )
+    incremental_file_count = (
+        len(inc_scope.reviewable_files)
+        if (provider_plan.mode == "incremental" and inc_scope is not None)
+        else 0
+    )
+    plan = ReviewPlan(
+        mode=provider_plan.mode,
+        full_review_reason=provider_plan.full_review_reason,
+        contract_change_causes=change_causes,
+        contract_change_details=change_details,
+        will_fallback_from_prior_session=(
+            stored_session is not None and provider_plan.mode == "full"
+        ),
+        provider=primary_provider,
+        prior_provider=stored_session.provider if stored_session is not None else "",
+        prior_head_sha=stored_session.last_head_sha if stored_session is not None else "",
+        head_sha=scope.head_sha,
+        merge_base=scope.merge_base,
+        patch_digest=scope.patch_digest,
+        reviewable_file_count=len(scope.reviewable_files),
+        incremental_file_count=incremental_file_count,
+    )
+    return _PreparedReview(
+        plan=plan,
+        scope=scope,
+        contract_config=contract_config,
+        policy=policy,
+        allowed_rule_ids=allowed_rule_ids,
+        current_contract_digest=current_contract_digest,
+        current_session_contract_digest=current_session_contract_digest,
+        branch=branch,
+        stored_session=stored_session,
+        prior_session=prior_session,
+        inc_scope=inc_scope,
+        inc_prompt=inc_prompt,
+        snapshot_context=snapshot_context,
+        initial_reviewed_sha=initial_reviewed_sha,
+        change_causes=change_causes,
+        change_details=change_details,
+        force_bypassed_evidence=force_bypassed_evidence,
+        forced_provider=forced_provider,
+        candidates=tuple(candidates),
+        config_payload=config_payload,
+    )
+
+
+def _plan_from_preflight(
+    repo_root: Path,
+    preflight: SnapshotPreflight,
+    *,
+    explicit_provider: str | None = None,
+    reprobe: bool = False,
+    force: bool = False,
+    reviewer_note: str = "",
+    env: dict[str, str] | None = None,
+) -> ReviewPlan:
+    if preflight.static_findings:
+        return ReviewPlan(
+            mode="static",
+            full_review_reason="",
+            contract_change_causes=(),
+            contract_change_details=(),
+            will_fallback_from_prior_session=False,
+            provider="static",
+            prior_provider="",
+            prior_head_sha="",
+            head_sha=preflight.scope.head_sha,
+            merge_base=preflight.scope.merge_base,
+            patch_digest=preflight.scope.patch_digest,
+            reviewable_file_count=len(preflight.scope.reviewable_files),
+            incremental_file_count=0,
+            static_findings=preflight.static_findings,
+        )
+    eff_env = clean_git_env(os.environ if env is None else env)
+    prepared = _prepare_review_execution(
+        repo_root,
+        scope=preflight.scope,
+        config=preflight.config,
+        policy=preflight.policy,
+        main_branch=preflight.main_branch,
+        explicit_provider=explicit_provider,
+        reprobe=reprobe,
+        force=force,
+        reviewer_note=reviewer_note,
+        env=eff_env,
+        persist_receipt=False,
+        read_only_providers=True,
+        need_snapshot_context=False,
+        resolve_providers=True,
+    )
+    return prepared.plan
+
+
+def plan_architecture_review(
+    repo_root: Path,
+    *,
+    scope: ReviewScope | None = None,
+    config: GuardConfig | None = None,
+    policy: Policy | None = None,
+    main_branch: str | None = None,
+    explicit_provider: str | None = None,
+    reprobe: bool = False,
+    force: bool = False,
+    reviewer_note: str = "",
+    env: dict[str, str] | None = None,
+) -> ReviewPlan:
+    """Compute the snapshot-bound, read-only execution plan for the next architecture review."""
+    preflight = evaluate_snapshot_preflight(
+        repo_root,
+        main_branch=main_branch,
+        scope=scope,
+        config=config,
+        policy=policy,
+    )
+    return _plan_from_preflight(
+        repo_root,
+        preflight,
+        explicit_provider=explicit_provider,
+        reprobe=reprobe,
+        force=force,
+        reviewer_note=reviewer_note,
+        env=env,
     )
 
 
@@ -264,7 +925,7 @@ def run_architecture_review(
     scope: ReviewScope | None = None,
     config: GuardConfig | None = None,
     policy: Policy | None = None,
-    main_branch: str = "main",
+    main_branch: str | None = None,
     explicit_provider: str | None = None,
     reprobe: bool = False,
     force: bool = False,
@@ -276,13 +937,25 @@ def run_architecture_review(
     """Run independent architecture review; `reviewer_fn` is a Python-only unit-test seam."""
     eff_env = clean_git_env(os.environ if env is None else env)
     eff_note = _sanitize_reviewer_note(reviewer_note)
-    scope = (
-        scope
-        if scope is not None
-        else collect_review_scope(repo_root, main_branch=main_branch)
+    prepared = _prepare_review_execution(
+        repo_root,
+        scope=scope,
+        config=config,
+        policy=policy,
+        main_branch=main_branch,
+        explicit_provider=explicit_provider,
+        reprobe=reprobe,
+        force=force,
+        reviewer_note=eff_note,
+        env=eff_env,
+        persist_receipt=True,
+        read_only_providers=False,
+        need_snapshot_context=True,
+        resolve_providers=(reviewer_fn is None),
     )
+    scope = prepared.scope
 
-    if scope.is_exempt:
+    if prepared.plan.mode == "exempt":
         return ReviewResult(
             verdict="GO",
             summary="EXEMPT: documentation and non-code configuration only.",
@@ -294,119 +967,53 @@ def run_architecture_review(
             mode="exempt",
         )
 
-    contract_config = (
-        config
-        if config is not None
-        else load_config(repo_root, revision=scope.head_sha)
-    )
-    policy = (
-        policy
-        if policy is not None
-        else load_policy(repo_root, revision=scope.head_sha, config=contract_config)
-    )
-    allowed_rule_ids = tuple(rule.id for rule in policy.rules)
-    current_contract_digest = compute_review_contract_digest(
-        policy, contract_config, repo_root=repo_root, revision=scope.head_sha, scope=scope
-    )
-    current_session_contract_digest = compute_session_contract_digest(
-        policy, contract_config, repo_root=repo_root, revision=scope.head_sha, scope=scope
-    )
-    branch = current_branch_name(repo_root)
-    stored_session = (
-        None if branch == "HEAD" else load_review_session(repo_root, branch)
-    ) or _find_matching_prior_session(repo_root, scope, branch)
-    prior_session = stored_session
-    receipt_contract_changed = prior_session is not None and (
-        not prior_session.contract_digest or prior_session.contract_digest != current_contract_digest
-    )
-    if not force:
-        existing = resolve_or_carry_forward_receipt(
-            repo_root,
-            scope,
-            config=contract_config,
-            policy=policy,
-            contract_digest=current_contract_digest,
-            persist=True,
+    if prepared.existing_receipt is not None:
+        existing = prepared.existing_receipt
+        return ReviewResult(
+            verdict="GO",
+            summary=str(
+                existing.get("summary")
+                or "Reused verified architecture review receipt."
+            ),
+            blocking_findings=(),
+            provider=f"reused:{existing.get('provider', 'unknown')}",
+            patch_digest=scope.patch_digest,
+            head_sha=scope.head_sha,
+            merge_base=scope.merge_base,
+            mode=str(existing.get("mode") or "reused"),
+            session_id=str(existing.get("session_id") or ""),
+            log_path=str(existing.get("log_path") or ""),
         )
-        if existing is not None:
-            return ReviewResult(
-                verdict="GO",
-                summary=str(
-                    existing.get("summary")
-                    or "Reused verified architecture review receipt."
-                ),
-                blocking_findings=(),
-                provider=f"reused:{existing.get('provider', 'unknown')}",
-                patch_digest=scope.patch_digest,
-                head_sha=scope.head_sha,
-                merge_base=scope.merge_base,
-                mode=str(existing.get("mode") or "reused"),
-                session_id=str(existing.get("session_id") or ""),
-                log_path=str(existing.get("log_path") or ""),
-            )
-    else:
-        existing = None
 
-    session_contract_changed = _session_contract_changed(
-        repo_root, scope, contract_config, policy, prior_session,
-        session_contract_digest=current_session_contract_digest,
-        receipt_contract_changed=receipt_contract_changed,
-    )
-    change_causes = ()
-    if session_contract_changed and prior_session is not None:
-        if not force:
-            change_causes = contract_change_causes(
-                repo_root, scope, prior_session.context_head_sha, contract_config, policy,
-            )
-            print("[arch-review] review contract changed: " + ", ".join(change_causes), file=sys.stderr)
-        prior_session = None
+    assert prepared.contract_config is not None
+    assert prepared.policy is not None
+    assert prepared.snapshot_context is not None
+    contract_config = prepared.contract_config
+    policy = prepared.policy
+    allowed_rule_ids = prepared.allowed_rule_ids
+    current_contract_digest = prepared.current_contract_digest
+    current_session_contract_digest = prepared.current_session_contract_digest
+    branch = prepared.branch
+    stored_session = prepared.stored_session
+    prior_session = prepared.prior_session
+    inc_scope = prepared.inc_scope
+    inc_prompt = prepared.inc_prompt
+    snapshot_context = prepared.snapshot_context
+    initial_reviewed_sha = prepared.initial_reviewed_sha
+    change_causes = prepared.change_causes
+    change_details = prepared.change_details
 
-    try:
-        branch_delta = _collect_branch_delta(
-            repo_root, scope, prior_session, config=contract_config
+    if change_causes and not force:
+        print(
+            _format_contract_invalidation_notice(change_causes, change_details),
+            file=sys.stderr,
         )
-    except RuntimeError:
-        branch_delta = None
-    inc_scope = branch_delta if (branch_delta is not None and branch_delta.has_changes) else None
-    same_branch_patch = branch_delta is not None and not branch_delta.has_changes
-    can_incremental = prior_session is not None and (
-        inc_scope is not None
-        or _is_unchanged_rebuttal_round(scope, prior_session, eff_note)
-        or _is_boundary_refresh_round(
-            repo_root, scope, prior_session,
-            receipt_contract_changed=receipt_contract_changed,
-            same_branch_patch=same_branch_patch,
+    if force and prepared.force_bypassed_evidence:
+        print(
+            "[arch-review] --force bypasses reusable review evidence; starting a full review.",
+            file=sys.stderr,
         )
-    )
-    if force:
-        direct_receipt = load_valid_receipt(repo_root, scope.patch_digest)
-        has_direct_receipt = (
-            direct_receipt is not None
-            and direct_receipt.get("head_sha") == scope.head_sha
-            and direct_receipt.get("merge_base") == scope.merge_base
-            and direct_receipt.get("contract_digest") == current_contract_digest
-        )
-        if has_direct_receipt or (can_incremental and prior_session and prior_session.session_id):
-            print("[arch-review] --force bypasses reusable review evidence; starting a full review.", file=sys.stderr)
-        prior_session = None
-        inc_scope = None
-        can_incremental = False
 
-    anchor_session = review_anchor_session(
-        repo_root, scope, stored_session, config=contract_config
-    )
-    initial_reviewed_sha = anchor_session.initial_head_sha if anchor_session else ""
-    snapshot_context = _snapshot_context(
-        repo_root,
-        scope,
-        config=contract_config,
-        reviewer_note=eff_note,
-        initial_reviewed_sha=initial_reviewed_sha,
-        prior_reviewed_sha=(
-            prior_session.last_head_sha if prior_session else anchor_session.last_head_sha if anchor_session else ""
-        ),
-        task_blueprint_anchors=anchor_session.task_blueprint_anchors if anchor_session else None,
-    )
     full_prompt_cache: str | None = None
 
     def _get_full_prompt() -> str:
@@ -423,29 +1030,6 @@ def run_architecture_review(
                 config=contract_config,
             )
         return full_prompt_cache
-
-    inc_prompt = None
-    if can_incremental and prior_session is not None:
-        try:
-            inc_prompt = build_incremental_review_prompt(
-                repo_root,
-                scope,
-                prior_session,
-                inc_scope,
-                snapshot_context=snapshot_context,
-                receipt_contract_changed=receipt_contract_changed,
-                same_branch_patch=same_branch_patch,
-                reviewer_note=eff_note,
-                policy=policy,
-                config=contract_config,
-            )
-        except _PriorModuleContextUnavailable:
-            if not force and not change_causes:
-                change_causes = contract_change_causes(
-                    repo_root, scope, prior_session.context_head_sha, contract_config, policy,
-                )
-            prior_session = None
-            inc_scope = None
 
     prev_head_sha = prior_session.last_head_sha if prior_session is not None else None
     resolved_session_id = ""
@@ -469,6 +1053,7 @@ def run_architecture_review(
             prev_head_sha=prev_head_sha,
             reviewer_note=eff_note,
             contract_change_causes=change_causes,
+            contract_change_details=change_details,
             env=eff_env,
         )
         payload = validate_review_output(
@@ -489,9 +1074,8 @@ def run_architecture_review(
             )
         )
     else:
-        candidates, config_payload = resolve_provider_order(
-            repo_root, explicit_provider=explicit_provider, reprobe=reprobe, env=eff_env
-        )
+        candidates = prepared.candidates
+        config_payload = prepared.config_payload
         if not candidates:
             raise RuntimeError(
                 "No available architecture review CLI; check provider installation and credentials."
@@ -499,9 +1083,7 @@ def run_architecture_review(
         errors: list[str] = []
         payload = None
         chosen_provider = ""
-        forced_provider = (explicit_provider or eff_env.get("THE_GUARD_REVIEW_PROVIDER", "")).strip()
-        if not forced_provider and prior_session and prior_session.session_id and inc_prompt is not None:
-            candidates = sorted(candidates, key=lambda candidate: candidate[0] != prior_session.provider)
+        forced_provider = prepared.forced_provider
         for provider, binary_path in candidates:
             model, effort = resolve_provider_model_config(
                 provider, config_payload, eff_env
@@ -549,6 +1131,7 @@ def run_architecture_review(
                             effort=effort,
                             allowed_rule_ids=allowed_rule_ids,
                             contract_change_causes=change_causes,
+                            contract_change_details=change_details,
                         ),
                         provider=provider, env=eff_env, sleep=_sleep_fn,
                     )

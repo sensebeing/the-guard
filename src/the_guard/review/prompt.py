@@ -1223,6 +1223,10 @@ def build_review_prompt(
 class _PriorModuleContextUnavailable(RuntimeError):
     """An incremental prompt cannot verify the previously reviewed module context."""
 
+    def __init__(self, message: str, *, causes: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.causes = tuple(dict.fromkeys(path for path in causes if path))
+
 
 def _incremental_context_delta(
     context: _ReviewSnapshotContext,
@@ -1360,7 +1364,8 @@ def _render_module_context_delta(
         prior_rule = prior_rules_by_id.get(rule.id)
         if prior_rule is None:
             raise _PriorModuleContextUnavailable(
-                f"Applicable policy rule {rule.id} was absent at prior head"
+                f"Applicable policy rule {rule.id} was absent at prior head",
+                causes=(rule.details,) if rule.details else (),
             )
         if prior_rule.detail_body != rule.detail_body:
             diff = _resolved_document_diff(
@@ -1368,7 +1373,8 @@ def _render_module_context_delta(
             )
             if len(diff) > 8_000:
                 raise _PriorModuleContextUnavailable(
-                    f"Policy rule diff for {rule.id} exceeds 8000 chars"
+                    f"Policy rule diff for {rule.id} exceeds 8000 chars",
+                    causes=(rule.details,) if rule.details else (),
                 )
             policy_rule_changes.append((rule, diff))
 
@@ -1438,22 +1444,32 @@ def _render_module_context_delta(
     if not (has_module_changes or policy_rule_changes):
         return
 
-    omitted_before = budget.omitted
+    header_omitted = False
     if has_module_changes:
+        before_header = budget.omitted
         budget.append("## Updated Module Scope & Boundary Context")
+        header_omitted = budget.omitted > before_header
     if removed_bindings or added_bindings:
+        before = budget.omitted
         budget.append("\n".join([
             "Declared `boundary_docs` changes by module",
             *(f"- `{module}` removed `{path}`" for module, path in sorted(removed_bindings)),
             *(f"- `{module}` added `{path}`" for module, path in added_bindings),
         ]))
-        if budget.omitted != omitted_before:
-            raise _PriorModuleContextUnavailable("Boundary declaration changes exceed the document budget")
+        if header_omitted or budget.omitted > before:
+            raise _PriorModuleContextUnavailable(
+                "Boundary declaration changes exceed the document budget",
+                causes=(".guard/config.json",),
+            )
+    boundary_omitted: list[str] = []
     if removed_docs:
+        before = budget.omitted
         budget.append(
             "Removed from declared boundary_docs (no longer bound as module boundary): "
             + ", ".join(f"`{path}`" for path in removed_docs)
         )
+        if budget.omitted > before:
+            boundary_omitted.append(".guard/config.json")
     if new_modules:
         prior_rules = scoped_topology_rules(prior_config.topology, prior_touched)
         new_topology = {
@@ -1463,16 +1479,22 @@ def _render_module_context_delta(
         new_topology["modules"] = [
             declarations.get(module, {"path": module}) for module in sorted(new_modules)
         ]
+        before = budget.omitted
         budget.append(
             "Newly touched modules. Inspect each whole module against its boundary and topology.\n"
             + "\n".join(f"- `{module}`" for module in sorted(new_modules))
             + "\n```json\n" + json.dumps(new_topology, indent=2) + "\n```"
         )
+        if budget.omitted > before:
+            boundary_omitted.append(".guard/config.json")
     loaded_sources = set()
     rendered_transitions: set[tuple[str, str | None, str | None]] = set()
     for doc in current_docs.values():
         if doc.path in new_docs and doc.source_path not in loaded_sources:
+            before = budget.omitted
             doc.render(budget, head)
+            if budget.omitted > before:
+                boundary_omitted.append(doc.path)
             loaded_sources.add(doc.source_path)
             rendered_transitions.add((doc.source_path, None, doc.body))
 
@@ -1523,12 +1545,28 @@ def _render_module_context_delta(
         if transition in rendered_transitions:
             continue
         rendered_transitions.add(transition)
+        before = budget.omitted
         if in_verified_scope(source, prior_body):
             budget.append(scope_pointer("boundary document", path, source))
         else:
             diff = deferred_diff(path, source, prior_body, current_body)
             budget.append(f"### Boundary diff outside the verified branch delta: `{path}`\n{_bounded_document_diff(diff)}")
+        if budget.omitted > before:
+            boundary_omitted.append(path)
+    if boundary_omitted or (
+        header_omitted and (removed_docs or new_modules or new_docs or changed_docs)
+    ):
+        fallback_boundary = (
+            tuple(dict.fromkeys(boundary_omitted))
+            or tuple(dict.fromkeys([*sorted(changed_docs), *sorted(new_docs)]))
+            or (".guard/config.json",)
+        )
+        raise _PriorModuleContextUnavailable(
+            "Module boundary context changes exceed the document budget",
+            causes=fallback_boundary,
+        )
     if changed_blueprints:
+        omitted_blueprints: list[str] = []
         for path in changed_blueprints:
             doc = context.documents.get(path)
             source = doc.source_path if doc else path
@@ -1537,6 +1575,7 @@ def _render_module_context_delta(
             if transition in rendered_transitions:
                 continue
             rendered_transitions.add(transition)
+            before = budget.omitted
             if prior_body is None and current_body is not None:
                 if doc is not None:
                     doc.render(budget, head)
@@ -1549,9 +1588,15 @@ def _render_module_context_delta(
             else:
                 diff = deferred_diff(path, source, prior_body, current_body)
                 budget.append(f"### Architecture blueprint diff outside the verified branch delta: `{path}`\n{_bounded_document_diff(diff)}")
-        if budget.omitted != omitted_before:
-            raise _PriorModuleContextUnavailable("Architecture blueprint changes exceed the document budget")
+            if budget.omitted > before:
+                omitted_blueprints.append(path)
+        if omitted_blueprints or header_omitted:
+            raise _PriorModuleContextUnavailable(
+                "Architecture blueprint changes exceed the document budget",
+                causes=tuple(omitted_blueprints or changed_blueprints),
+            )
     if role_changes:
+        before = budget.omitted
         budget.append("\n".join([
             "Declared module role changes",
             *(
@@ -1559,20 +1604,33 @@ def _render_module_context_delta(
                 for module, relation, prior_role, current_role in role_changes
             ),
         ]))
-        if budget.omitted != omitted_before:
-            raise _PriorModuleContextUnavailable("Module role changes exceed the document budget")
+        if header_omitted or budget.omitted > before:
+            raise _PriorModuleContextUnavailable(
+                "Module role changes exceed the document budget",
+                causes=(".guard/config.json",),
+            )
     if policy_rule_changes:
         omitted_before_policy = budget.omitted
         budget.append(
             "## Updated Policy Rules\n"
             "Re-verify the reviewed branch against the updated policy rule requirements below."
         )
+        omitted_rules: list[str] = []
         for rule, diff in policy_rule_changes:
+            before = budget.omitted
             budget.append(
                 f"### {rule.id} (`{rule.details}`)\n```diff\n{diff.rstrip()}\n```"
             )
+            if budget.omitted > before and rule.details:
+                omitted_rules.append(rule.details)
         if budget.omitted != omitted_before_policy:
-            raise _PriorModuleContextUnavailable("Policy rule changes exceed the document budget")
+            raise _PriorModuleContextUnavailable(
+                "Policy rule changes exceed the document budget",
+                causes=tuple(
+                    dict.fromkeys(omitted_rules)
+                    or dict.fromkeys(rule.details for rule, _ in policy_rule_changes if rule.details)
+                ),
+            )
 
 
 def build_incremental_review_prompt(

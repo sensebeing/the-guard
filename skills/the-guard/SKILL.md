@@ -51,7 +51,12 @@ prompts as `stream-json` on stdin. Snapshot Git reads run with
 them. Each run's `.meta.json` and `index.jsonl` record `prompt_bytes` and the selected `model`
 and `effort` when set. Full runs set `full_review_reason` to `force`, `no_prior_session`,
 `contract_changed`, `no_incremental_delta`, `provider_changed`, `missing_session_id` or
-`resume_failed`. Contract invalidation records `contract_change_causes`.
+`resume_failed`. Session contract invalidation records exact triggering paths in
+`contract_change_causes` and structured semantic causes in `contract_change_details`.
+`guard review --plan` (or `guard review --plan --json`) performs a zero-cost, zero-side-effect
+preflight showing whether the next review will be `reused`, `incremental`, `exempt`, `static`, or
+fall back to a cold `full` review along with exact causes and details (cannot be combined with
+`--github-pr`).
 Log retention protects the ten newest runs across all worktrees and up to four runs per active
 worktree within seven days of the newest run. `index.jsonl` rotates at 2 MiB. Isolated Codex
 homes clear `tmp/` while retaining sessions.
@@ -64,12 +69,14 @@ homes clear `tmp/` while retaining sessions.
 2. **Check while editing.** Run `guard check --base origin/main` for the changed scope, or
    `guard check --file <path>` for focused feedback. Use the repository's actual base when it
    differs from `origin/main`. Fix policy and topology regressions before requesting review.
-3. **Commit and review.** Commit the intended changes on the topic branch, then run
+3. **Commit and review.** Commit the intended changes on the topic branch. Optionally run
+   `guard review --plan` (or `--plan --json`) first for a zero-cost preflight verifying whether
+   the next review will run `reused`, `incremental`, or fall back to cold `full` and why. Then run
    `guard review` (omit `--base` to use the configured default, or pass `--base origin/<main>`
    rather than a potentially stale local `--base main`) for an independent pre-merge architecture
    review of committed snapshots. All `guard review` subcommands (`run`, `check-push`, `probe`,
    `publish-github`) accept `--base` as an alias for `--main-branch`.
-   A clean static check or successful `guard probe` is not an independent review receipt.
+   A clean static check, `--plan` preview, or successful `guard probe` is not an independent review receipt.
 4. **Resolve or rebut.** Fix blocking findings at the architectural root cause across the affected
    pattern, preserving real safety boundaries. Commit fixes and rerun plain `guard review`; the prior
    session resumes incrementally, which is several times faster than a cold run. Do not pass `--force`

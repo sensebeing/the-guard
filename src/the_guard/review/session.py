@@ -10,7 +10,7 @@ import os
 import re
 import time
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -330,7 +330,138 @@ def _glob_matches_path(path: str, pattern: str) -> bool:
     return _match(0, 0)
 
 
-def applicable_policy_rules(
+MAX_INVALIDATION_CAUSES = 5
+
+
+def append_bounded_cause(causes: list[str], seen: set[str], path: str) -> bool:
+    """Record a distinct non-empty invalidation cause up to MAX_INVALIDATION_CAUSES."""
+    if path and path not in seen and len(causes) < MAX_INVALIDATION_CAUSES:
+        seen.add(path)
+        causes.append(path)
+    return len(causes) >= MAX_INVALIDATION_CAUSES
+
+
+@dataclass(frozen=True)
+class TagMatchEvidence:
+    """Structured evidence for one matching scope tag on a policy rule."""
+
+    tag: str
+    file_paths: tuple[str, ...] = ()
+    module_paths: tuple[str, ...] = ()
+    unrestricted: bool = False
+
+
+@dataclass(frozen=True)
+class RuleApplicabilityEvidence:
+    """Structured evidence explaining why a policy rule applies to a reviewed scope."""
+
+    direct_paths: tuple[str, ...] = ()
+    tag_matches: tuple[TagMatchEvidence, ...] = ()
+
+
+def _is_frontend_file_path(path: str) -> bool:
+    posix = PurePosixPath(path)
+    return posix.suffix.lower() in _FRONTEND_EXTENSIONS or any(
+        part.lower() in _FRONTEND_PATH_PARTS for part in posix.parts
+    )
+
+
+def _is_frontend_module_path(module_path: str) -> bool:
+    return any(
+        part.lower() in _FRONTEND_PATH_PARTS
+        for part in PurePosixPath(module_path).parts
+    )
+
+
+def _module_has_frontend_language(module_decl: Mapping[str, Any] | None) -> bool:
+    if not module_decl:
+        return False
+    return any(
+        isinstance(lang, str) and lang.strip().lower() in _FRONTEND_LANGUAGES
+        for lang in module_decl.get("languages", ())
+    )
+
+
+def _is_skill_file_path(path: str) -> bool:
+    return (
+        any(marker in f"/{path}" for marker in PROMPT_SKILL_PATH_MARKERS)
+        or path.startswith(_SKILL_PREFIXES)
+        or PurePosixPath(path).name == "SKILL.md"
+    )
+
+
+def _iter_frontend_paths(
+    reviewable: tuple[str, ...], sorted_touched: tuple[str, ...]
+) -> Iterator[str]:
+    for path in reviewable:
+        if _is_frontend_file_path(path):
+            yield path
+    for module_path in sorted_touched:
+        if _is_frontend_module_path(module_path):
+            yield module_path
+
+
+def _iter_frontend_language_modules(
+    sorted_touched: tuple[str, ...],
+    declared_modules: Mapping[str, Mapping[str, Any]],
+) -> Iterator[str]:
+    for module_path in sorted_touched:
+        if _module_has_frontend_language(declared_modules.get(module_path)):
+            yield module_path
+
+
+def _match_scope_tag(
+    tag: str,
+    reviewable: tuple[str, ...],
+    sorted_touched: tuple[str, ...],
+    config: GuardConfig,
+    *,
+    include_evidence: bool,
+    declared_modules: Mapping[str, Mapping[str, Any]] | None = None,
+) -> TagMatchEvidence | None:
+    """Single owner for matching one policy scope tag against reviewed files and touched modules."""
+    rule_scope_globs = config.review.get("rule_scope_globs", {})
+    if tag in rule_scope_globs:
+        globs = rule_scope_globs[tag]
+        matches = (
+            path
+            for path in (*reviewable, *sorted_touched)
+            if any(_glob_matches_path(path, pattern) for pattern in globs)
+        )
+        if include_evidence:
+            paths = tuple(dict.fromkeys(matches))
+            return TagMatchEvidence(tag=tag, file_paths=paths) if paths else None
+        return TagMatchEvidence(tag=tag) if next(matches, None) is not None else None
+    if tag == "frontend":
+        modules_by_path = (
+            declared_modules
+            if declared_modules is not None
+            else {m["path"]: m for m in config.topology.get("modules", ())}
+        )
+        lang_modules = _iter_frontend_language_modules(sorted_touched, modules_by_path)
+        fe_paths = _iter_frontend_paths(reviewable, sorted_touched)
+        if include_evidence:
+            paths = tuple(dict.fromkeys(fe_paths))
+            modules = tuple(dict.fromkeys(lang_modules))
+            return (
+                TagMatchEvidence(tag=tag, file_paths=paths, module_paths=modules)
+                if (paths or modules)
+                else None
+            )
+        has_match = (
+            next(lang_modules, None) is not None or next(fe_paths, None) is not None
+        )
+        return TagMatchEvidence(tag=tag) if has_match else None
+    if tag == "skill":
+        matches = (path for path in reviewable if _is_skill_file_path(path))
+        if include_evidence:
+            paths = tuple(dict.fromkeys(matches))
+            return TagMatchEvidence(tag=tag, file_paths=paths) if paths else None
+        return TagMatchEvidence(tag=tag) if next(matches, None) is not None else None
+    return TagMatchEvidence(tag=tag, unrestricted=True)
+
+
+def _evaluate_applicable_policy_rules(
     policy: Policy,
     scope: ReviewScope | None,
     config: GuardConfig,
@@ -338,10 +469,18 @@ def applicable_policy_rules(
     *,
     repo_root: Path | None = None,
     revision: str | None = None,
-) -> tuple[Rule, ...]:
-    """Filter manifest policy rules to those applicable to the reviewed scope (fail-closed)."""
-    if scope is None or scope.submodule_changes:
-        return policy.rules
+    include_evidence: bool = False,
+) -> tuple[tuple[Rule, RuleApplicabilityEvidence | None], ...]:
+    """Single owner for policy rule applicability and optional structured trigger evidence."""
+    if scope is None:
+        return tuple((rule, RuleApplicabilityEvidence() if include_evidence else None) for rule in policy.rules)
+    if scope.submodule_changes:
+        ev = (
+            RuleApplicabilityEvidence(direct_paths=tuple(sub.path for sub in scope.submodule_changes))
+            if include_evidence
+            else None
+        )
+        return tuple((rule, ev) for rule in policy.rules)
     changed = set(scope.changed_files)
     root_paths = root_contract_document_paths(config)
     eff_rev = revision or scope.head_sha
@@ -403,65 +542,599 @@ def applicable_policy_rules(
 
         changed_aliases = changed
 
-    if any(_doc_aliases(path) & changed_aliases for path in root_paths):
-        return policy.rules
+    changed_root_docs = tuple(
+        sorted(path for path in root_paths if _doc_aliases(path) & changed_aliases)
+    )
+    if changed_root_docs:
+        ev = RuleApplicabilityEvidence(direct_paths=changed_root_docs) if include_evidence else None
+        return tuple((rule, ev) for rule in policy.rules)
 
-    rule_scope_globs = config.review.get("rule_scope_globs", {})
-    touched_set = set(touched)
+    sorted_touched = tuple(sorted(set(touched)))
     reviewable = scope.reviewable_files
-    candidate_paths = (*reviewable, *sorted(touched_set))
     declared_modules = {m["path"]: m for m in config.topology.get("modules", ())}
-    has_frontend_language = any(
-        lang.strip().lower() in _FRONTEND_LANGUAGES
-        for module_path in touched_set
-        for lang in declared_modules.get(module_path, {}).get("languages", ())
-        if isinstance(lang, str)
-    )
-    has_frontend_path = has_frontend_language or any(
-        PurePosixPath(path).suffix.lower() in _FRONTEND_EXTENSIONS
-        or any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(path).parts)
-        for path in reviewable
-    ) or any(
-        any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(path).parts)
-        for path in touched_set
-    )
-    has_skill_path = any(
-        any(marker in f"/{path}" for marker in PROMPT_SKILL_PATH_MARKERS)
-        or path.startswith(_SKILL_PREFIXES)
-        or PurePosixPath(path).name == "SKILL.md"
-        for path in reviewable
-    )
+    tag_cache: dict[str, TagMatchEvidence | None] = {}
 
-    tag_cache: dict[str, bool] = {}
-
-    def _tag_matches(tag: str) -> bool:
-        if tag in tag_cache:
-            return tag_cache[tag]
-        if tag in rule_scope_globs:
-            globs = rule_scope_globs[tag]
-            matched = any(
-                _glob_matches_path(path, pattern)
-                for path in candidate_paths
-                for pattern in globs
+    def _match_tag(tag: str) -> TagMatchEvidence | None:
+        if tag not in tag_cache:
+            tag_cache[tag] = _match_scope_tag(
+                tag,
+                reviewable,
+                sorted_touched,
+                config,
+                include_evidence=include_evidence,
+                declared_modules=declared_modules,
             )
-        elif tag == "frontend":
-            matched = has_frontend_path
-        elif tag == "skill":
-            matched = has_skill_path
-        else:
-            matched = True
-        tag_cache[tag] = matched
-        return matched
+        return tag_cache[tag]
 
+    selected: list[tuple[Rule, RuleApplicabilityEvidence | None]] = []
+    for rule in policy.rules:
+        rule_doc_changed = bool(_doc_aliases(rule.details) & changed_aliases)
+        if not include_evidence:
+            if rule_doc_changed or any(_match_tag(tag) is not None for tag in rule.scope):
+                selected.append((rule, None))
+            continue
+        direct_paths = (rule.details,) if (rule_doc_changed and rule.details) else ()
+        tag_matches = tuple(
+            tag_ev
+            for tag in rule.scope
+            if (tag_ev := _match_tag(tag)) is not None
+        )
+        if rule_doc_changed or tag_matches:
+            selected.append((
+                rule,
+                RuleApplicabilityEvidence(
+                    direct_paths=direct_paths,
+                    tag_matches=tag_matches,
+                ),
+            ))
+    return tuple(selected)
+
+
+def applicable_policy_rule_evidence(
+    policy: Policy,
+    scope: ReviewScope | None,
+    config: GuardConfig,
+    touched: Collection[str],
+    *,
+    repo_root: Path | None = None,
+    revision: str | None = None,
+) -> tuple[tuple[Rule, RuleApplicabilityEvidence], ...]:
+    """Return applicable manifest rules paired with structured trigger evidence."""
+    return tuple(
+        (rule, ev if ev is not None else RuleApplicabilityEvidence())
+        for rule, ev in _evaluate_applicable_policy_rules(
+            policy,
+            scope,
+            config,
+            touched,
+            repo_root=repo_root,
+            revision=revision,
+            include_evidence=True,
+        )
+    )
+
+
+def applicable_policy_rules(
+    policy: Policy,
+    scope: ReviewScope | None,
+    config: GuardConfig,
+    touched: Collection[str],
+    *,
+    repo_root: Path | None = None,
+    revision: str | None = None,
+) -> tuple[Rule, ...]:
+    """Filter manifest policy rules to those applicable to the reviewed scope (fail-closed)."""
     return tuple(
         rule
-        for rule in policy.rules
-        if (_doc_aliases(rule.details) & changed_aliases)
-        or any(_tag_matches(tag) for tag in rule.scope)
+        for rule, _ in _evaluate_applicable_policy_rules(
+            policy,
+            scope,
+            config,
+            touched,
+            repo_root=repo_root,
+            revision=revision,
+            include_evidence=False,
+        )
     )
 
 
-def session_config_invalidated(
+@dataclass(frozen=True)
+class ReviewabilityPathChange:
+    """Exact causes and details explaining why one existing branch file flipped reviewability."""
+
+    added: bool
+    causes: tuple[str, ...] = ()
+    details: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReviewabilityChangeDiagnosis:
+    """Per-path reviewability transitions computed by the scope owner."""
+
+    changes: Mapping[str, ReviewabilityPathChange] = field(default_factory=dict)
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(self.changes)
+
+
+def record_reviewability_invalidation(
+    reviewability_changes: ReviewabilityChangeDiagnosis | None,
+    causes: list[str],
+    seen_causes: set[str],
+    details: list[str],
+    seen_details: set[str],
+) -> None:
+    """Record scope-owner reviewability transition causes and details."""
+    if reviewability_changes is None or not reviewability_changes.changes:
+        return
+    for path in sorted(reviewability_changes.changes):
+        change = reviewability_changes.changes[path]
+        for cause in change.causes:
+            append_bounded_cause(causes, seen_causes, cause)
+        for detail in change.details:
+            if detail and detail not in seen_details:
+                seen_details.add(detail)
+                details.append(detail)
+
+
+def diagnose_applicable_rule_transition(
+    rule: Rule,
+    evidence: RuleApplicabilityEvidence,
+    *,
+    prior_config: GuardConfig,
+    curr_config: GuardConfig,
+    prior_scope: ReviewScope,
+    curr_scope: ReviewScope,
+    prior_touched: Collection[str] = (),
+    curr_touched: Collection[str] = (),
+    prior_module_files: Mapping[str, Collection[str]] | None = None,
+    curr_module_files: Mapping[str, Collection[str]] | None = None,
+    reviewability_changes: ReviewabilityChangeDiagnosis | None = None,
+    added: bool,
+    manifest_changed: bool,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Attribute a single rule entering or leaving the applicable set to exact paths/details."""
+    if manifest_changed:
+        return (), (f"applicable_rules_changed:{rule.id}",)
+
+    causes: list[str] = []
+    seen_causes: set[str] = set()
+    details: list[str] = []
+    seen_details: set[str] = set()
+
+    def _add_cause(path: str) -> bool:
+        return append_bounded_cause(causes, seen_causes, path)
+
+    def _add_detail(tag: str) -> None:
+        if tag and tag not in seen_details:
+            seen_details.add(tag)
+            details.append(tag)
+
+    active_scope = curr_scope if added else prior_scope
+    other_scope = prior_scope if added else curr_scope
+    active_config = curr_config if added else prior_config
+    other_config = prior_config if added else curr_config
+    active_touched = set(curr_touched if added else prior_touched)
+    other_touched = set(prior_touched if added else curr_touched)
+    active_sorted_touched = tuple(sorted(active_touched))
+    active_module_files = (curr_module_files if added else prior_module_files) or {}
+    other_module_files = (prior_module_files if added else curr_module_files) or {}
+
+    active_reviewable = set(active_scope.reviewable_files)
+    other_reviewable = set(other_scope.reviewable_files)
+    active_changed = set(active_scope.changed_files)
+    other_changed = set(other_scope.changed_files)
+    diff_reviewable = active_reviewable - other_reviewable
+    diff_changed = active_changed - other_changed
+    diff_touched = active_touched - other_touched
+    has_reviewability_overlap = bool(diff_reviewable & other_changed)
+
+    active_globs = active_config.review.get("rule_scope_globs", {})
+    other_globs = other_config.review.get("rule_scope_globs", {})
+    active_declared_modules = {m["path"]: m for m in active_config.topology.get("modules", ())}
+    other_declared_modules = {m["path"]: m for m in other_config.topology.get("modules", ())}
+
+    effective_selector_changed = False
+
+    def _attribute_reviewable_path(path: str) -> bool:
+        if path in diff_changed:
+            _add_cause(path)
+            return True
+        if path in other_changed:
+            change = (
+                reviewability_changes.changes.get(path)
+                if reviewability_changes is not None
+                else None
+            )
+            if change is not None:
+                for cause in change.causes:
+                    _add_cause(cause)
+                for detail in change.details:
+                    _add_detail(detail)
+                return bool(change.causes)
+            _add_detail(
+                "new_reviewable_files_in_prior_diff"
+                if added
+                else "removed_reviewable_files_in_curr_diff"
+            )
+            return False
+        return False
+
+    def _attribute_module_files(module_path: str) -> bool:
+        mod_files = sorted(active_module_files.get(module_path, ()))
+        if not mod_files:
+            return False
+        attributed = False
+        for mod_file in mod_files:
+            if mod_file in diff_reviewable and _attribute_reviewable_path(mod_file):
+                attributed = True
+                if len(causes) >= MAX_INVALIDATION_CAUSES and not has_reviewability_overlap:
+                    break
+        if not attributed:
+            if active_declared_modules.get(module_path) != other_declared_modules.get(module_path):
+                _add_cause(".guard/config.json")
+            else:
+                for mod_file in mod_files:
+                    if _add_cause(mod_file):
+                        break
+            attributed = True
+        return attributed
+
+    if evidence.direct_paths:
+        matched_direct = False
+        for path in evidence.direct_paths:
+            if path in diff_changed:
+                matched_direct = True
+                if _add_cause(path):
+                    break
+        if not matched_direct:
+            for path in evidence.direct_paths:
+                if _add_cause(path):
+                    break
+
+    fallback_paths: list[str] = []
+    seen_fallback: set[str] = set()
+
+    for tag_ev in evidence.tag_matches:
+        tag = tag_ev.tag
+        selector_changed = active_globs.get(tag) != other_globs.get(tag)
+        tag_attributed = False
+
+        if selector_changed:
+            if tag_ev.unrestricted:
+                ev_reviewable = active_scope.reviewable_files
+                ev_touched = active_sorted_touched
+                direct_ev_files: set[str] = set()
+                direct_ev_modules: set[str] = set()
+            else:
+                direct_ev_files = {
+                    path for path in tag_ev.file_paths if path in active_reviewable
+                }
+                ev_file_set = set(direct_ev_files)
+                direct_ev_modules = set(tag_ev.module_paths) | {
+                    path for path in tag_ev.file_paths if path in active_touched
+                }
+                ev_module_set = set(direct_ev_modules)
+                for module_path in direct_ev_modules:
+                    ev_file_set.update(active_module_files.get(module_path, ()))
+                if ev_file_set:
+                    for module_path, mod_files in active_module_files.items():
+                        if ev_file_set.intersection(mod_files):
+                            ev_module_set.add(module_path)
+                ev_reviewable = tuple(sorted(ev_file_set))
+                ev_touched = tuple(sorted(ev_module_set))
+
+            other_match = _match_scope_tag(
+                tag,
+                ev_reviewable,
+                ev_touched,
+                other_config,
+                include_evidence=False,
+                declared_modules=other_declared_modules,
+            )
+            if other_match is None:
+                effective_selector_changed = True
+                _add_cause(".guard/config.json")
+                tag_attributed = True
+            else:
+                if tag_ev.unrestricted:
+                    existing_ev_files = tuple(
+                        path for path in ev_reviewable if path not in diff_reviewable
+                    )
+                    existing_ev_modules = tuple(
+                        module_path for module_path in ev_touched if module_path not in diff_touched
+                    )
+                else:
+                    existing_direct_modules = {
+                        module_path
+                        for module_path in direct_ev_modules
+                        if module_path not in diff_touched
+                    }
+                    existing_ev_file_set = {
+                        path for path in direct_ev_files if path not in diff_reviewable
+                    }
+                    for module_path in existing_direct_modules:
+                        active_files = active_module_files.get(module_path, ())
+                        owned_files = (
+                            set(active_files).intersection(
+                                other_module_files.get(module_path, ())
+                            )
+                            if other_module_files
+                            else active_files
+                        )
+                        existing_ev_file_set.update(
+                            path for path in owned_files if path not in diff_reviewable
+                        )
+                    existing_ev_module_set = set(existing_direct_modules)
+                    if existing_ev_file_set:
+                        for module_path, mod_files in active_module_files.items():
+                            other_files = (
+                                other_module_files.get(module_path, ())
+                                if other_module_files
+                                else mod_files
+                            )
+                            if module_path not in diff_touched and existing_ev_file_set.intersection(
+                                other_files
+                            ):
+                                existing_ev_module_set.add(module_path)
+                    existing_ev_files = tuple(sorted(existing_ev_file_set))
+                    existing_ev_modules = tuple(sorted(existing_ev_module_set))
+                if (existing_ev_files or existing_ev_modules) and _match_scope_tag(
+                    tag,
+                    existing_ev_files,
+                    existing_ev_modules,
+                    other_config,
+                    include_evidence=False,
+                    declared_modules=other_declared_modules,
+                ) is None:
+                    effective_selector_changed = True
+                    _add_cause(".guard/config.json")
+                    tag_attributed = True
+
+        if tag_ev.file_paths:
+            for path in tag_ev.file_paths:
+                if path in diff_reviewable:
+                    if len(causes) >= MAX_INVALIDATION_CAUSES and path not in other_changed:
+                        continue
+                    if _attribute_reviewable_path(path):
+                        tag_attributed = True
+                elif path in diff_touched:
+                    if _attribute_module_files(path):
+                        tag_attributed = True
+                if len(causes) >= MAX_INVALIDATION_CAUSES and not has_reviewability_overlap:
+                    break
+            if not tag_attributed:
+                for path in tag_ev.file_paths:
+                    if path in active_reviewable:
+                        if append_bounded_cause(fallback_paths, seen_fallback, path):
+                            break
+
+        if tag_ev.module_paths:
+            for module_path in tag_ev.module_paths:
+                if module_path in diff_touched:
+                    if _attribute_module_files(module_path):
+                        tag_attributed = True
+                if not _module_has_frontend_language(other_declared_modules.get(module_path)):
+                    _add_cause(".guard/config.json")
+                    tag_attributed = True
+                if len(causes) >= MAX_INVALIDATION_CAUSES and not has_reviewability_overlap:
+                    break
+
+        if tag_ev.unrestricted and not tag_attributed:
+            for path in sorted(diff_reviewable):
+                if len(causes) >= MAX_INVALIDATION_CAUSES and path not in other_changed:
+                    continue
+                _attribute_reviewable_path(path)
+                if len(causes) >= MAX_INVALIDATION_CAUSES and not has_reviewability_overlap:
+                    break
+
+    if effective_selector_changed:
+        _add_detail("review_selector:rule_scope_globs")
+    _add_detail(f"applicable_rules_changed:{rule.id}")
+
+    if not causes:
+        for path in fallback_paths:
+            if _add_cause(path):
+                break
+    if not causes:
+        _add_cause(curr_config.manifest_file)
+    return tuple(causes), tuple(details)
+
+
+@dataclass(frozen=True)
+class SessionContractInvalidation:
+    """Exact repository paths and structured causes invalidating warm session continuation."""
+
+    causes: tuple[str, ...] = ()
+    details: tuple[str, ...] = ()
+
+    @property
+    def invalidated(self) -> bool:
+        return bool(self.causes or self.details)
+
+
+def root_config_projection_diff_keys(
+    prior_config: GuardConfig, curr_config: GuardConfig,
+) -> tuple[str, ...]:
+    """Return dotted root-config keys whose session projection changed."""
+    prior_root = _root_config_projection(prior_config)
+    curr_root = _root_config_projection(curr_config)
+    changed: list[str] = []
+    for key in sorted(prior_root.keys() | curr_root.keys()):
+        prior_val = prior_root.get(key)
+        curr_val = curr_root.get(key)
+        if prior_val == curr_val:
+            continue
+        if (
+            key in {"topology", "review"}
+            and isinstance(prior_val, dict)
+            and isinstance(curr_val, dict)
+        ):
+            for subkey in sorted(prior_val.keys() | curr_val.keys()):
+                if prior_val.get(subkey) != curr_val.get(subkey):
+                    changed.append(f"{key}.{subkey}")
+        else:
+            changed.append(key)
+    return tuple(changed)
+
+
+def _rule_structural_payload(rule: Rule) -> dict[str, Any]:
+    payload = asdict(rule)
+    payload.pop("detail_body", None)
+    return payload
+
+
+def diagnose_session_root_contract_invalidation(
+    repo_root: Path,
+    prior_scope: ReviewScope,
+    prior_config: GuardConfig,
+    prior_policy: Policy,
+    prior_touched: Collection[str],
+    scope: ReviewScope,
+    config: GuardConfig,
+    policy: Policy,
+    touched: Collection[str],
+    *,
+    prior_module_files: Mapping[str, Collection[str]] | None = None,
+    curr_module_files: Mapping[str, Collection[str]] | None = None,
+    reviewability_changes: ReviewabilityChangeDiagnosis | None = None,
+) -> SessionContractInvalidation:
+    """Identify exact paths and structured causes behind a session_contract_digest mismatch."""
+    causes: list[str] = []
+    seen_causes: set[str] = set()
+    details: list[str] = []
+    seen_details: set[str] = set()
+
+    def _add_cause(path: str) -> bool:
+        return append_bounded_cause(causes, seen_causes, path)
+
+    def _add_detail(tag: str) -> None:
+        if tag and tag not in seen_details:
+            seen_details.add(tag)
+            details.append(tag)
+
+    for key in root_config_projection_diff_keys(prior_config, config):
+        _add_cause(".guard/config.json")
+        _add_detail(f"root_config:{key}")
+
+    record_reviewability_invalidation(
+        reviewability_changes,
+        causes,
+        seen_causes,
+        details,
+        seen_details,
+    )
+
+    resolved_prior_module_files = prior_module_files
+    if resolved_prior_module_files is None:
+        computed_prior_files: dict[str, set[str]] = {}
+        resolve_scope_modules(
+            repo_root,
+            prior_scope,
+            prior_config,
+            revision=prior_scope.head_sha,
+            module_files=computed_prior_files,
+        )
+        resolved_prior_module_files = computed_prior_files
+
+    resolved_curr_module_files = curr_module_files
+    if resolved_curr_module_files is None:
+        computed_curr_files: dict[str, set[str]] = {}
+        resolve_scope_modules(
+            repo_root,
+            scope,
+            config,
+            revision=scope.head_sha,
+            module_files=computed_curr_files,
+        )
+        resolved_curr_module_files = computed_curr_files
+
+    prior_root_docs = _snapshot_document_bodies(
+        repo_root,
+        root_contract_document_paths(prior_config),
+        prior_scope.head_sha,
+        config=prior_config,
+    )
+    curr_root_docs = _snapshot_document_bodies(
+        repo_root,
+        root_contract_document_paths(config),
+        scope.head_sha,
+        config=config,
+    )
+    for path in sorted(prior_root_docs.keys() | curr_root_docs.keys()):
+        if prior_root_docs.get(path) != curr_root_docs.get(path):
+            _add_cause(path)
+            _add_detail(f"root_doc:{path}")
+
+    prior_rule_entries = applicable_policy_rule_evidence(
+        prior_policy, prior_scope, prior_config, prior_touched,
+        repo_root=repo_root, revision=prior_scope.head_sha,
+    )
+    curr_rule_entries = applicable_policy_rule_evidence(
+        policy, scope, config, touched,
+        repo_root=repo_root, revision=scope.head_sha,
+    )
+    prior_rules = tuple(rule for rule, _ in prior_rule_entries)
+    curr_rules = tuple(rule for rule, _ in curr_rule_entries)
+    if prior_policy.schema != policy.schema:
+        _add_cause(config.manifest_file)
+        _add_detail("applicable_rules_changed:manifest_schema")
+
+    prior_by_id = {rule.id: (rule, ev) for rule, ev in prior_rule_entries}
+    curr_by_id = {rule.id: (rule, ev) for rule, ev in curr_rule_entries}
+    manifest_changed = (
+        prior_config.manifest_file != config.manifest_file
+        or prior_root_docs.get(config.manifest_file) != curr_root_docs.get(config.manifest_file)
+    )
+    for rule_id in sorted(prior_by_id.keys() | curr_by_id.keys()):
+        prior_entry = prior_by_id.get(rule_id)
+        curr_entry = curr_by_id.get(rule_id)
+        if prior_entry is None or curr_entry is None:
+            added = curr_entry is not None
+            entry = curr_entry if added else prior_entry
+            assert entry is not None
+            rule_obj, rule_ev = entry
+            trans_causes, trans_details = diagnose_applicable_rule_transition(
+                rule_obj,
+                rule_ev,
+                prior_config=prior_config,
+                curr_config=config,
+                prior_scope=prior_scope,
+                curr_scope=scope,
+                prior_touched=prior_touched,
+                curr_touched=touched,
+                prior_module_files=resolved_prior_module_files,
+                curr_module_files=resolved_curr_module_files,
+                reviewability_changes=reviewability_changes,
+                added=added,
+                manifest_changed=manifest_changed,
+            )
+            for path in trans_causes:
+                if _add_cause(path):
+                    break
+            for tag in trans_details:
+                _add_detail(tag)
+        elif _rule_structural_payload(prior_entry[0]) != _rule_structural_payload(curr_entry[0]):
+            _add_detail(f"applicable_rules_changed:{rule_id}")
+            _add_cause(config.manifest_file)
+
+    if not details and [rule.id for rule in prior_rules] != [rule.id for rule in curr_rules]:
+        _add_cause(config.manifest_file)
+        _add_detail("applicable_rules_changed")
+
+    if not causes and not details:
+        return SessionContractInvalidation(
+            causes=("contract_version_or_legacy",),
+            details=("contract_version_or_legacy",),
+        )
+    return SessionContractInvalidation(
+        causes=tuple(causes) if causes else ("contract_version_or_legacy",),
+        details=tuple(details),
+    )
+
+
+def evaluate_session_config_invalidation(
     prior_base_config: GuardConfig,
     prior_config: GuardConfig,
     curr_base_config: GuardConfig,
@@ -472,19 +1145,28 @@ def session_config_invalidated(
     upstream: set[str],
     downstream: set[str],
     same_merge_base: bool,
-) -> bool:
-    """Return True when config changes invalidate warm session continuation."""
+) -> SessionContractInvalidation:
+    """Return exact invalidation causes and details when config changes break warm continuation."""
     prior_delta = branch_config_delta(prior_base_config, prior_config)
     curr_delta = branch_config_delta(curr_base_config, curr_config)
+    details: list[str] = []
 
-    if prior_delta.changed_review_selectors != curr_delta.changed_review_selectors:
-        return True
+    for key in sorted(
+        prior_delta.changed_review_selectors.keys()
+        | curr_delta.changed_review_selectors.keys()
+    ):
+        if prior_delta.changed_review_selectors.get(
+            key
+        ) != curr_delta.changed_review_selectors.get(key):
+            details.append(f"review_selector:{key}")
 
-    for module_path in (
-        prior_delta.changed_modules.keys() | curr_delta.changed_modules.keys()
-    ) - owned:
-        if prior_delta.changed_modules.get(module_path) != curr_delta.changed_modules.get(module_path):
-            return True
+    for module_path in sorted(
+        (prior_delta.changed_modules.keys() | curr_delta.changed_modules.keys()) - owned
+    ):
+        if prior_delta.changed_modules.get(
+            module_path
+        ) != curr_delta.changed_modules.get(module_path):
+            details.append(f"non_owned_module:{module_path}")
 
     outside_modules = {
         module["path"]
@@ -515,7 +1197,7 @@ def session_config_invalidated(
 
     for key in _SCOPED_RULE_KEYS:
         if _non_owned_rule_delta(prior_delta, key) != _non_owned_rule_delta(curr_delta, key):
-            return True
+            details.append(f"non_owned_rule:{key}")
 
     if not same_merge_base:
         prior_upstream_projection = _scoped_config_payload(
@@ -537,9 +1219,14 @@ def session_config_invalidated(
             include_neighbour_roles=False,
         )
         if prior_upstream_projection != curr_upstream_projection:
-            return True
+            details.append("upstream_base_config")
 
-    return False
+    if not details:
+        return SessionContractInvalidation()
+    return SessionContractInvalidation(
+        causes=(".guard/config.json",),
+        details=tuple(details),
+    )
 
 
 def scoped_contract_document_paths(
@@ -1251,6 +1938,7 @@ class ReviewRunLogger:
         model: str = "",
         effort: str = "",
         contract_change_causes: tuple[str, ...] = (),
+        contract_change_details: tuple[str, ...] = (),
         env: dict[str, str] | None = None,
     ) -> None:
         self.worktree = str(worktree_path.resolve())
@@ -1270,6 +1958,7 @@ class ReviewRunLogger:
         self.effort = effort
         self.prompt_bytes = len(prompt.encode("utf-8"))
         self.contract_change_causes = contract_change_causes
+        self.contract_change_details = contract_change_details
         self.started_at = datetime.now(UTC).isoformat()
         self._start_mono = time.monotonic()
 
@@ -1472,6 +2161,8 @@ class ReviewRunLogger:
             payload["effort"] = self.effort
         if self.contract_change_causes:
             payload["contract_change_causes"] = list(self.contract_change_causes)
+        if self.contract_change_details:
+            payload["contract_change_details"] = list(self.contract_change_details)
         try:
             serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
             self.meta_path.write_text(serialized, encoding="utf-8")
