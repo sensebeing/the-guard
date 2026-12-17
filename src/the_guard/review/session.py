@@ -330,7 +330,16 @@ def _glob_matches_path(path: str, pattern: str) -> bool:
     return _match(0, 0)
 
 
-def applicable_policy_rule_triggers(
+@dataclass(frozen=True)
+class RuleApplicabilityEvidence:
+    """Structured evidence explaining why a policy rule applies to a reviewed scope."""
+
+    file_paths: tuple[str, ...] = ()
+    module_language_triggered: bool = False
+    unrestricted_match: bool = False
+
+
+def _evaluate_applicable_policy_rules(
     policy: Policy,
     scope: ReviewScope | None,
     config: GuardConfig,
@@ -338,13 +347,18 @@ def applicable_policy_rule_triggers(
     *,
     repo_root: Path | None = None,
     revision: str | None = None,
-) -> tuple[tuple[Rule, tuple[str, ...]], ...]:
-    """Return applicable manifest rules paired with the exact scope paths triggering each rule."""
+    include_evidence: bool = False,
+) -> tuple[tuple[Rule, RuleApplicabilityEvidence | None], ...]:
+    """Single owner for policy rule applicability and optional structured trigger evidence."""
     if scope is None:
-        return tuple((rule, ()) for rule in policy.rules)
+        return tuple((rule, RuleApplicabilityEvidence() if include_evidence else None) for rule in policy.rules)
     if scope.submodule_changes:
-        sub_paths = tuple(sub.path for sub in scope.submodule_changes)
-        return tuple((rule, sub_paths) for rule in policy.rules)
+        ev = (
+            RuleApplicabilityEvidence(file_paths=tuple(sub.path for sub in scope.submodule_changes))
+            if include_evidence
+            else None
+        )
+        return tuple((rule, ev) for rule in policy.rules)
     changed = set(scope.changed_files)
     root_paths = root_contract_document_paths(config)
     eff_rev = revision or scope.head_sha
@@ -410,14 +424,65 @@ def applicable_policy_rule_triggers(
         sorted(path for path in root_paths if _doc_aliases(path) & changed_aliases)
     )
     if changed_root_docs:
-        return tuple((rule, changed_root_docs) for rule in policy.rules)
+        ev = RuleApplicabilityEvidence(file_paths=changed_root_docs) if include_evidence else None
+        return tuple((rule, ev) for rule in policy.rules)
 
     rule_scope_globs = config.review.get("rule_scope_globs", {})
     touched_set = set(touched)
     reviewable = scope.reviewable_files
     candidate_paths = (*reviewable, *sorted(touched_set))
     declared_modules = {m["path"]: m for m in config.topology.get("modules", ())}
-    frontend_paths = tuple(
+
+    if not include_evidence:
+        has_frontend_language = any(
+            lang.strip().lower() in _FRONTEND_LANGUAGES
+            for module_path in touched_set
+            for lang in declared_modules.get(module_path, {}).get("languages", ())
+            if isinstance(lang, str)
+        )
+        has_frontend_path = has_frontend_language or any(
+            PurePosixPath(path).suffix.lower() in _FRONTEND_EXTENSIONS
+            or any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(path).parts)
+            for path in reviewable
+        ) or any(
+            any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(path).parts)
+            for path in touched_set
+        )
+        has_skill_path = any(
+            any(marker in f"/{path}" for marker in PROMPT_SKILL_PATH_MARKERS)
+            or path.startswith(_SKILL_PREFIXES)
+            or PurePosixPath(path).name == "SKILL.md"
+            for path in reviewable
+        )
+        bool_cache: dict[str, bool] = {}
+
+        def _tag_matches_fast(tag: str) -> bool:
+            if tag in bool_cache:
+                return bool_cache[tag]
+            if tag in rule_scope_globs:
+                globs = rule_scope_globs[tag]
+                matched = any(
+                    _glob_matches_path(path, pattern)
+                    for path in candidate_paths
+                    for pattern in globs
+                )
+            elif tag == "frontend":
+                matched = has_frontend_path
+            elif tag == "skill":
+                matched = has_skill_path
+            else:
+                matched = True
+            bool_cache[tag] = matched
+            return matched
+
+        return tuple(
+            (rule, None)
+            for rule in policy.rules
+            if (_doc_aliases(rule.details) & changed_aliases)
+            or any(_tag_matches_fast(tag) for tag in rule.scope)
+        )
+
+    frontend_file_paths = tuple(
         dict.fromkeys([
             *(
                 path
@@ -428,29 +493,31 @@ def applicable_policy_rule_triggers(
             *(
                 module_path
                 for module_path in sorted(touched_set)
-                if any(
-                    lang.strip().lower() in _FRONTEND_LANGUAGES
-                    for lang in declared_modules.get(module_path, {}).get("languages", ())
-                    if isinstance(lang, str)
-                )
-                or any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(module_path).parts)
+                if any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(module_path).parts)
             ),
         ])
     )
-    skill_paths = tuple(
-        path
-        for path in reviewable
-        if any(marker in f"/{path}" for marker in PROMPT_SKILL_PATH_MARKERS)
-        or path.startswith(_SKILL_PREFIXES)
-        or PurePosixPath(path).name == "SKILL.md"
+    has_frontend_language = any(
+        lang.strip().lower() in _FRONTEND_LANGUAGES
+        for module_path in touched_set
+        for lang in declared_modules.get(module_path, {}).get("languages", ())
+        if isinstance(lang, str)
     )
-    default_paths = tuple(reviewable) or tuple(sorted(touched_set))
+    skill_paths = tuple(
+        dict.fromkeys(
+            path
+            for path in reviewable
+            if any(marker in f"/{path}" for marker in PROMPT_SKILL_PATH_MARKERS)
+            or path.startswith(_SKILL_PREFIXES)
+            or PurePosixPath(path).name == "SKILL.md"
+        )
+    )
 
-    tag_cache: dict[str, tuple[str, ...] | None] = {}
+    ev_cache: dict[str, RuleApplicabilityEvidence | None] = {}
 
-    def _tag_evidence(tag: str) -> tuple[str, ...] | None:
-        if tag in tag_cache:
-            return tag_cache[tag]
+    def _tag_evidence(tag: str) -> RuleApplicabilityEvidence | None:
+        if tag in ev_cache:
+            return ev_cache[tag]
         if tag in rule_scope_globs:
             globs = rule_scope_globs[tag]
             matched = tuple(
@@ -460,33 +527,77 @@ def applicable_policy_rule_triggers(
                     if any(_glob_matches_path(path, pattern) for pattern in globs)
                 )
             )
-            evidence: tuple[str, ...] | None = matched if matched else None
+            ev: RuleApplicabilityEvidence | None = (
+                RuleApplicabilityEvidence(file_paths=matched) if matched else None
+            )
         elif tag == "frontend":
-            evidence = frontend_paths if frontend_paths else None
+            if frontend_file_paths or has_frontend_language:
+                ev = RuleApplicabilityEvidence(
+                    file_paths=frontend_file_paths,
+                    module_language_triggered=has_frontend_language and not frontend_file_paths,
+                )
+            else:
+                ev = None
         elif tag == "skill":
-            evidence = skill_paths if skill_paths else None
+            ev = RuleApplicabilityEvidence(file_paths=skill_paths) if skill_paths else None
         else:
-            evidence = default_paths
-        tag_cache[tag] = evidence
-        return evidence
+            ev = RuleApplicabilityEvidence(unrestricted_match=True)
+        ev_cache[tag] = ev
+        return ev
 
-    selected: list[tuple[Rule, tuple[str, ...]]] = []
+    selected: list[tuple[Rule, RuleApplicabilityEvidence | None]] = []
     for rule in policy.rules:
-        evidence_paths: list[str] = []
+        seen_paths: dict[str, None] = {}
+        module_lang_only = False
+        unrestricted = False
         rule_doc_changed = bool(_doc_aliases(rule.details) & changed_aliases)
         if rule_doc_changed and rule.details:
-            evidence_paths.append(rule.details)
+            seen_paths[rule.details] = None
         tag_matched = False
         for tag in rule.scope:
-            tag_paths = _tag_evidence(tag)
-            if tag_paths is not None:
+            tag_ev = _tag_evidence(tag)
+            if tag_ev is not None:
                 tag_matched = True
-                for path in tag_paths:
-                    if path not in evidence_paths:
-                        evidence_paths.append(path)
+                for path in tag_ev.file_paths:
+                    seen_paths[path] = None
+                if tag_ev.module_language_triggered:
+                    module_lang_only = True
+                if tag_ev.unrestricted_match:
+                    unrestricted = True
         if rule_doc_changed or tag_matched:
-            selected.append((rule, tuple(evidence_paths)))
+            selected.append((
+                rule,
+                RuleApplicabilityEvidence(
+                    file_paths=tuple(seen_paths),
+                    module_language_triggered=module_lang_only and not seen_paths,
+                    unrestricted_match=unrestricted,
+                ),
+            ))
     return tuple(selected)
+
+
+def applicable_policy_rule_evidence(
+    policy: Policy,
+    scope: ReviewScope | None,
+    config: GuardConfig,
+    touched: Collection[str],
+    *,
+    repo_root: Path | None = None,
+    revision: str | None = None,
+) -> tuple[tuple[Rule, RuleApplicabilityEvidence], ...]:
+    """Return applicable manifest rules paired with structured trigger evidence."""
+    return tuple(
+        (rule, ev if ev is not None else RuleApplicabilityEvidence())
+        for rule, ev in _evaluate_applicable_policy_rules(
+            policy,
+            scope,
+            config,
+            touched,
+            repo_root=repo_root,
+            revision=revision,
+            include_evidence=True,
+        )
+    )
 
 
 def applicable_policy_rules(
@@ -501,15 +612,69 @@ def applicable_policy_rules(
     """Filter manifest policy rules to those applicable to the reviewed scope (fail-closed)."""
     return tuple(
         rule
-        for rule, _ in applicable_policy_rule_triggers(
+        for rule, _ in _evaluate_applicable_policy_rules(
             policy,
             scope,
             config,
             touched,
             repo_root=repo_root,
             revision=revision,
+            include_evidence=False,
         )
     )
+
+
+def diagnose_applicable_rule_transition(
+    rule: Rule,
+    evidence: RuleApplicabilityEvidence,
+    *,
+    prior_config: GuardConfig,
+    curr_config: GuardConfig,
+    prior_scope: ReviewScope,
+    curr_scope: ReviewScope,
+    added: bool,
+    manifest_changed: bool,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Attribute a single rule entering or leaving the applicable set to exact paths/details."""
+    causes: list[str] = []
+    details: list[str] = []
+
+    def _add_cause(path: str) -> None:
+        if path and path not in causes:
+            causes.append(path)
+
+    prior_globs = prior_config.review.get("rule_scope_globs", {})
+    curr_globs = curr_config.review.get("rule_scope_globs", {})
+    selector_changed_for_rule = any(
+        prior_globs.get(tag) != curr_globs.get(tag) for tag in rule.scope
+    )
+    if selector_changed_for_rule:
+        _add_cause(".guard/config.json")
+        details.append("review_selector:rule_scope_globs")
+    details.append(f"applicable_rules_changed:{rule.id}")
+
+    if manifest_changed or selector_changed_for_rule:
+        return tuple(causes), tuple(details)
+
+    if evidence.module_language_triggered:
+        _add_cause(".guard/config.json")
+        return tuple(causes), tuple(details)
+
+    diff_reviewable = (
+        set(curr_scope.reviewable_files) - set(prior_scope.reviewable_files)
+        if added
+        else set(prior_scope.reviewable_files) - set(curr_scope.reviewable_files)
+    )
+    if evidence.file_paths:
+        preferred = tuple(path for path in evidence.file_paths if path in diff_reviewable)
+        for path in (preferred or evidence.file_paths):
+            _add_cause(path)
+    elif evidence.unrestricted_match:
+        for path in sorted(diff_reviewable)[:5]:
+            _add_cause(path)
+    if not causes:
+        _add_cause(curr_config.manifest_file)
+    return tuple(causes), tuple(details)
 
 
 @dataclass(frozen=True)
@@ -599,11 +764,11 @@ def diagnose_session_root_contract_invalidation(
             _add_cause(path)
             _add_detail(f"root_doc:{path}")
 
-    prior_rule_entries = applicable_policy_rule_triggers(
+    prior_rule_entries = applicable_policy_rule_evidence(
         prior_policy, prior_scope, prior_config, prior_touched,
         repo_root=repo_root, revision=prior_scope.head_sha,
     )
-    curr_rule_entries = applicable_policy_rule_triggers(
+    curr_rule_entries = applicable_policy_rule_evidence(
         policy, scope, config, touched,
         repo_root=repo_root, revision=scope.head_sha,
     )
@@ -613,36 +778,31 @@ def diagnose_session_root_contract_invalidation(
         _add_cause(config.manifest_file)
         _add_detail("applicable_rules_changed:manifest_schema")
 
-    prior_by_id = {rule.id: (rule, triggers) for rule, triggers in prior_rule_entries}
-    curr_by_id = {rule.id: (rule, triggers) for rule, triggers in curr_rule_entries}
-    rule_scope_globs_changed = (
-        prior_config.review.get("rule_scope_globs")
-        != config.review.get("rule_scope_globs")
-    )
-    if rule_scope_globs_changed and prior_by_id.keys() != curr_by_id.keys():
-        _add_cause(".guard/config.json")
-        _add_detail("review_selector:rule_scope_globs")
-
+    prior_by_id = {rule.id: (rule, ev) for rule, ev in prior_rule_entries}
+    curr_by_id = {rule.id: (rule, ev) for rule, ev in curr_rule_entries}
     manifest_changed = config.manifest_file in causes
-    newly_reviewable = set(scope.reviewable_files) - set(prior_scope.reviewable_files)
-    removed_reviewable = set(prior_scope.reviewable_files) - set(scope.reviewable_files)
     for rule_id in sorted(prior_by_id.keys() | curr_by_id.keys()):
         prior_entry = prior_by_id.get(rule_id)
         curr_entry = curr_by_id.get(rule_id)
         if prior_entry is None or curr_entry is None:
-            _add_detail(f"applicable_rules_changed:{rule_id}")
-            if not manifest_changed and not rule_scope_globs_changed:
-                if curr_entry is not None:
-                    _, triggers = curr_entry
-                    preferred = tuple(p for p in triggers if p in newly_reviewable)
-                    for path in (preferred or triggers):
-                        _add_cause(path)
-                else:
-                    assert prior_entry is not None
-                    _, triggers = prior_entry
-                    preferred = tuple(p for p in triggers if p in removed_reviewable)
-                    for path in (preferred or triggers):
-                        _add_cause(path)
+            added = curr_entry is not None
+            entry = curr_entry if added else prior_entry
+            assert entry is not None
+            rule_obj, rule_ev = entry
+            trans_causes, trans_details = diagnose_applicable_rule_transition(
+                rule_obj,
+                rule_ev,
+                prior_config=prior_config,
+                curr_config=config,
+                prior_scope=prior_scope,
+                curr_scope=scope,
+                added=added,
+                manifest_changed=manifest_changed,
+            )
+            for path in trans_causes:
+                _add_cause(path)
+            for tag in trans_details:
+                _add_detail(tag)
         elif _rule_structural_payload(prior_entry[0]) != _rule_structural_payload(curr_entry[0]):
             _add_detail(f"applicable_rules_changed:{rule_id}")
             _add_cause(config.manifest_file)

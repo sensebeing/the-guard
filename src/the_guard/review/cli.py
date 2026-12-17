@@ -18,15 +18,20 @@ from .github import publish_github_pr_review, resolve_github_publish_mode
 from ..auto_update import maybe_delegate_to_checkout, maybe_trigger_background_auto_update
 from ..config import GITHUB_PUBLISH_MODES, load_config
 from ..policy import PolicyError, load_policy
-from ..topology import run_topology_guard, check_contract_drift
 from .contract import PROVIDERS, BlockingFinding, validate_review_output
 from .session import ReviewResult, compute_review_contract_digest
-from .engine import ReviewPlan, plan_architecture_review, run_architecture_review
+from .engine import (
+    ReviewPlan,
+    _plan_from_preflight,
+    evaluate_snapshot_preflight,
+    run_architecture_review,
+)
 from .provider import probe_environment, resolve_provider_order
 from .repository import (
     collect_review_scope,
     diagnose_missing_receipt,
     local_branch_behind_origin,
+    resolve_commit_sha,
     resolve_or_carry_forward_receipt,
 )
 
@@ -219,20 +224,21 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
                 file=sys.stderr,
             )
             return 2
-        head_ref = args.head if args.command == "check-push" else "HEAD"
-        if args.command in {"run", "check-push"}:
-            config = load_config(root, revision=head_ref)
-        else:
-            config = load_config(root)
-        main_branch = args.main_branch or config.main_branch
         if args.command == "publish-github":
             if args.input_json == "-":
+                config = load_config(root)
                 data = json.loads(sys.stdin.read())
             elif args.input_json is not None:
+                config = load_config(root)
                 data = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
             else:
                 _warn_if_explicit_base_behind_origin(root, args.main_branch)
-                scope = collect_review_scope(root, main_branch=main_branch)
+                head_sha = resolve_commit_sha(root, "HEAD")
+                config = load_config(root, revision=head_sha)
+                main_branch = args.main_branch or config.main_branch
+                scope = collect_review_scope(
+                    root, main_branch=main_branch, head_ref=head_sha, config=config
+                )
                 receipt = resolve_or_carry_forward_receipt(root, scope)
                 if receipt is None:
                     raise ValueError(
@@ -294,29 +300,15 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
                 )
             return 0
         _warn_if_explicit_base_behind_origin(root, args.main_branch)
-        scope = collect_review_scope(
-            root, main_branch=main_branch, head_ref=head_ref, config=config
+        head_ref = args.head if args.command == "check-push" else "HEAD"
+        preflight = evaluate_snapshot_preflight(
+            root, head_ref=head_ref, main_branch=args.main_branch
         )
-        snapshot_config = config
-        snapshot_policy = load_policy(
-            root, revision=scope.head_sha, config=snapshot_config
-        )
-        static_findings = [
-            *run_topology_guard(
-                root,
-                list(scope.changed_files),
-                base=scope.merge_base,
-                config=snapshot_config,
-                revision=scope.head_sha,
-            ),
-            *check_contract_drift(
-                root,
-                list(scope.changed_files),
-                base=scope.merge_base,
-                config=snapshot_config,
-                revision=scope.head_sha,
-            ),
-        ]
+        scope = preflight.scope
+        snapshot_config = preflight.config
+        snapshot_policy = preflight.policy
+        main_branch = preflight.main_branch
+        static_findings = preflight.static_findings
         if args.command == "check-push":
             if static_findings:
                 if args.json:
@@ -378,17 +370,13 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
                 print(detail, file=sys.stderr)
             return 2
         if args.plan:
-            plan = plan_architecture_review(
+            plan = _plan_from_preflight(
                 root,
-                scope=scope,
-                config=snapshot_config,
-                policy=snapshot_policy,
-                main_branch=main_branch,
+                preflight,
                 explicit_provider=args.provider,
                 reprobe=args.reprobe,
                 force=args.force,
                 reviewer_note=args.note,
-                static_findings=static_findings,
             )
             if args.json:
                 payload = asdict(plan)

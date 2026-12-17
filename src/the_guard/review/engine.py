@@ -6,7 +6,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -53,6 +53,7 @@ from .repository import (
     load_review_session,
     load_valid_receipt,
     previous_review_scope,
+    resolve_commit_sha,
     resolve_or_carry_forward_receipt,
     review_anchor_session,
     save_receipt,
@@ -69,12 +70,24 @@ from .session import (
     ReviewRunLogger,
     ReviewSessionState,
     SessionContractInvalidation,
-    applicable_policy_rule_triggers,
+    applicable_policy_rule_evidence,
     compute_session_contract_digest,
+    diagnose_applicable_rule_transition,
     diagnose_session_root_contract_invalidation,
     evaluate_session_config_invalidation,
     is_valid_codex_home_key,
 )
+
+
+@dataclass(frozen=True)
+class SnapshotPreflight:
+    """Immutable snapshot-bound scope, contract, and deterministic check result."""
+
+    scope: ReviewScope
+    config: GuardConfig
+    policy: Policy
+    main_branch: str
+    static_findings: tuple[Any, ...]
 
 
 @dataclass(frozen=True)
@@ -295,29 +308,38 @@ def _evaluate_session_contract_invalidation(
 
     same_merge_base = prior_merge_base == scope.merge_base
     curr_applicable = {
-        rule.id: (rule, triggers)
-        for rule, triggers in applicable_policy_rule_triggers(
+        rule.id: (rule, ev)
+        for rule, ev in applicable_policy_rule_evidence(
             policy, scope, config, touched,
             repo_root=repo_root, revision=scope.head_sha,
         )
     }
     prior_applicable = {
-        rule.id: (rule, triggers)
-        for rule, triggers in applicable_policy_rule_triggers(
+        rule.id: (rule, ev)
+        for rule, ev in applicable_policy_rule_evidence(
             prior_policy, prior_scope, prior_config, prior_touched,
             repo_root=repo_root, revision=prior_head,
         )
     }
     changed_branch_files = set(scope.changed_files)
-    newly_reviewable = set(scope.reviewable_files) - set(prior_scope.reviewable_files)
     changed_detail_rules: list[tuple[str, Any]] = []
-    for rule_id, (curr_rule, curr_triggers) in curr_applicable.items():
+    for rule_id, (curr_rule, curr_ev) in curr_applicable.items():
         prior_entry = prior_applicable.get(rule_id)
         if prior_entry is None:
-            preferred = tuple(p for p in curr_triggers if p in newly_reviewable)
-            for path in (preferred or curr_triggers or (config.manifest_file,)):
+            trans_causes, trans_details = diagnose_applicable_rule_transition(
+                curr_rule,
+                curr_ev,
+                prior_config=prior_config,
+                curr_config=config,
+                prior_scope=prior_scope,
+                curr_scope=scope,
+                added=True,
+                manifest_changed=False,
+            )
+            for path in trans_causes:
                 _add_cause(path)
-            _add_detail(f"applicable_rules_changed:{rule_id}")
+            for tag in trans_details:
+                _add_detail(tag)
             continue
         prior_rule, _ = prior_entry
         if prior_rule.detail_body != curr_rule.detail_body:
@@ -385,13 +407,90 @@ def _format_contract_invalidation_notice(
     return f"[arch-review] review contract changed: {causes_text}"
 
 
+def _resolve_review_target(
+    repo_root: Path,
+    *,
+    head_ref: str = "HEAD",
+    main_branch: str | None = None,
+    scope: ReviewScope | None = None,
+    config: GuardConfig | None = None,
+) -> tuple[ReviewScope, GuardConfig, str]:
+    """Resolve target ref once to an immutable SHA and load its committed config and scope."""
+    if scope is not None:
+        contract_config = (
+            config
+            if config is not None
+            else load_config(repo_root, revision=scope.head_sha)
+        )
+        return scope, contract_config, main_branch or contract_config.main_branch
+    head_sha = resolve_commit_sha(repo_root, head_ref)
+    contract_config = (
+        config if config is not None else load_config(repo_root, revision=head_sha)
+    )
+    eff_main_branch = main_branch or contract_config.main_branch
+    resolved_scope = collect_review_scope(
+        repo_root,
+        main_branch=eff_main_branch,
+        head_ref=head_sha,
+        config=contract_config,
+    )
+    return resolved_scope, contract_config, eff_main_branch
+
+
+def evaluate_snapshot_preflight(
+    repo_root: Path,
+    *,
+    head_ref: str = "HEAD",
+    main_branch: str | None = None,
+    scope: ReviewScope | None = None,
+    config: GuardConfig | None = None,
+    policy: Policy | None = None,
+) -> SnapshotPreflight:
+    """Single owner for snapshot-bound scope, policy, and deterministic static checks."""
+    resolved_scope, contract_config, eff_main_branch = _resolve_review_target(
+        repo_root,
+        head_ref=head_ref,
+        main_branch=main_branch,
+        scope=scope,
+        config=config,
+    )
+    eff_policy = (
+        policy
+        if policy is not None
+        else load_policy(repo_root, revision=resolved_scope.head_sha, config=contract_config)
+    )
+    static_findings = tuple([
+        *run_topology_guard(
+            repo_root,
+            list(resolved_scope.changed_files),
+            base=resolved_scope.merge_base,
+            config=contract_config,
+            revision=resolved_scope.head_sha,
+        ),
+        *check_contract_drift(
+            repo_root,
+            list(resolved_scope.changed_files),
+            base=resolved_scope.merge_base,
+            config=contract_config,
+            revision=resolved_scope.head_sha,
+        ),
+    ])
+    return SnapshotPreflight(
+        scope=resolved_scope,
+        config=contract_config,
+        policy=eff_policy,
+        main_branch=eff_main_branch,
+        static_findings=static_findings,
+    )
+
+
 def _prepare_review_execution(
     repo_root: Path,
     *,
     scope: ReviewScope | None = None,
     config: GuardConfig | None = None,
     policy: Policy | None = None,
-    main_branch: str = "main",
+    main_branch: str | None = None,
     explicit_provider: str | None = None,
     reprobe: bool = False,
     force: bool = False,
@@ -403,10 +502,11 @@ def _prepare_review_execution(
     resolve_providers: bool,
 ) -> _PreparedReview:
     eff_note = _sanitize_reviewer_note(reviewer_note)
-    scope = (
-        scope
-        if scope is not None
-        else collect_review_scope(repo_root, main_branch=main_branch)
+    scope, contract_config, _ = _resolve_review_target(
+        repo_root,
+        main_branch=main_branch,
+        scope=scope,
+        config=config,
     )
 
     if scope.is_exempt:
@@ -429,11 +529,6 @@ def _prepare_review_execution(
             scope=scope,
         )
 
-    contract_config = (
-        config
-        if config is not None
-        else load_config(repo_root, revision=scope.head_sha)
-    )
     policy = (
         policy
         if policy is not None
@@ -655,6 +750,53 @@ def _prepare_review_execution(
     )
 
 
+def _plan_from_preflight(
+    repo_root: Path,
+    preflight: SnapshotPreflight,
+    *,
+    explicit_provider: str | None = None,
+    reprobe: bool = False,
+    force: bool = False,
+    reviewer_note: str = "",
+    env: dict[str, str] | None = None,
+) -> ReviewPlan:
+    if preflight.static_findings:
+        return ReviewPlan(
+            mode="static",
+            full_review_reason="",
+            contract_change_causes=(),
+            contract_change_details=(),
+            will_fallback_from_prior_session=False,
+            provider="static",
+            prior_provider="",
+            prior_head_sha="",
+            head_sha=preflight.scope.head_sha,
+            merge_base=preflight.scope.merge_base,
+            patch_digest=preflight.scope.patch_digest,
+            reviewable_file_count=len(preflight.scope.reviewable_files),
+            incremental_file_count=0,
+            static_findings=preflight.static_findings,
+        )
+    eff_env = clean_git_env(os.environ if env is None else env)
+    prepared = _prepare_review_execution(
+        repo_root,
+        scope=preflight.scope,
+        config=preflight.config,
+        policy=preflight.policy,
+        main_branch=preflight.main_branch,
+        explicit_provider=explicit_provider,
+        reprobe=reprobe,
+        force=force,
+        reviewer_note=reviewer_note,
+        env=eff_env,
+        persist_receipt=False,
+        read_only_providers=True,
+        need_snapshot_context=False,
+        resolve_providers=True,
+    )
+    return prepared.plan
+
+
 def plan_architecture_review(
     repo_root: Path,
     *,
@@ -667,84 +809,24 @@ def plan_architecture_review(
     force: bool = False,
     reviewer_note: str = "",
     env: dict[str, str] | None = None,
-    static_findings: Sequence[Any] | None = None,
 ) -> ReviewPlan:
     """Compute the snapshot-bound, read-only execution plan for the next architecture review."""
-    eff_env = clean_git_env(os.environ if env is None else env)
-    if scope is None:
-        head_config = config if config is not None else load_config(repo_root, revision="HEAD")
-        eff_main_branch = main_branch or head_config.main_branch
-        scope = collect_review_scope(
-            repo_root, main_branch=eff_main_branch, config=head_config
-        )
-        contract_config = head_config
-    else:
-        contract_config = (
-            config
-            if config is not None
-            else load_config(repo_root, revision=scope.head_sha)
-        )
-        eff_main_branch = main_branch or contract_config.main_branch
-
-    eff_policy = (
-        policy
-        if policy is not None
-        else load_policy(repo_root, revision=scope.head_sha, config=contract_config)
-    )
-    findings = (
-        tuple(static_findings)
-        if static_findings is not None
-        else tuple([
-            *run_topology_guard(
-                repo_root,
-                list(scope.changed_files),
-                base=scope.merge_base,
-                config=contract_config,
-                revision=scope.head_sha,
-            ),
-            *check_contract_drift(
-                repo_root,
-                list(scope.changed_files),
-                base=scope.merge_base,
-                config=contract_config,
-                revision=scope.head_sha,
-            ),
-        ])
-    )
-    if findings:
-        return ReviewPlan(
-            mode="static",
-            full_review_reason="",
-            contract_change_causes=(),
-            contract_change_details=(),
-            will_fallback_from_prior_session=False,
-            provider="static",
-            prior_provider="",
-            prior_head_sha="",
-            head_sha=scope.head_sha,
-            merge_base=scope.merge_base,
-            patch_digest=scope.patch_digest,
-            reviewable_file_count=len(scope.reviewable_files),
-            incremental_file_count=0,
-            static_findings=findings,
-        )
-    prepared = _prepare_review_execution(
+    preflight = evaluate_snapshot_preflight(
         repo_root,
+        main_branch=main_branch,
         scope=scope,
-        config=contract_config,
-        policy=eff_policy,
-        main_branch=eff_main_branch,
+        config=config,
+        policy=policy,
+    )
+    return _plan_from_preflight(
+        repo_root,
+        preflight,
         explicit_provider=explicit_provider,
         reprobe=reprobe,
         force=force,
         reviewer_note=reviewer_note,
-        env=eff_env,
-        persist_receipt=False,
-        read_only_providers=True,
-        need_snapshot_context=False,
-        resolve_providers=True,
+        env=env,
     )
-    return prepared.plan
 
 
 def _run_with_transient_retries(
@@ -785,7 +867,7 @@ def run_architecture_review(
     scope: ReviewScope | None = None,
     config: GuardConfig | None = None,
     policy: Policy | None = None,
-    main_branch: str = "main",
+    main_branch: str | None = None,
     explicit_provider: str | None = None,
     reprobe: bool = False,
     force: bool = False,

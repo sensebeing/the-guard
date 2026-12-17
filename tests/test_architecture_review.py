@@ -4086,7 +4086,7 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             # Explicit `--base refs/heads/main` DOES warn on stderr without overriding main_branch.
             recorded: list[str] = []
             with patch(
-                "the_guard.review.cli.collect_review_scope",
+                "the_guard.review.engine.collect_review_scope",
                 wraps=collect_review_scope,
             ) as wrapped_scope:
                 stdout, stderr = io.StringIO(), io.StringIO()

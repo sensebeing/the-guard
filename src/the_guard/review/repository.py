@@ -417,6 +417,13 @@ def _is_boundary_refresh_round(
     )
 
 
+def resolve_commit_sha(repo_root: Path, head_ref: str = "HEAD") -> str:
+    """Resolve a commit ref once into an immutable commit SHA."""
+    return _git_text(
+        repo_root, "rev-parse", "--verify", "--end-of-options", f"{head_ref}^{{commit}}"
+    )
+
+
 def collect_review_scope(
     repo_root: Path,
     main_branch: str = "main",
@@ -426,7 +433,7 @@ def collect_review_scope(
 ) -> ReviewScope:
     """Collect the committed review scope, reusing configuration from that head if supplied."""
     base_ref = resolve_base_ref(repo_root, main_branch)
-    head_sha = _git_text(repo_root, "rev-parse", "--verify", "--end-of-options", f"{head_ref}^{{commit}}")
+    head_sha = resolve_commit_sha(repo_root, head_ref)
     config = config or load_config(repo_root, revision=head_sha)
     merge_base = _git_text(repo_root, "merge-base", base_ref, head_sha)
 

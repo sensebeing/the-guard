@@ -17,7 +17,7 @@ import tempfile
 from unittest import mock
 
 from the_guard import auto_update, cli as root_cli
-from the_guard.review import ReviewPlan, documents as review_docs, plan_architecture_review, session
+from the_guard.review import ReviewPlan, documents as review_docs, plan_architecture_review, provider as review_provider, session
 from the_guard.review.cli import main as review_main, should_update_after_review
 from the_guard.review.engine import (
     build_review_prompt,
@@ -3154,6 +3154,32 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertEqual(meta["contract_change_details"], ["applicable_rules_changed:guard.frontend-only"])
             self.assertIn("FRONTEND_RULE_MARKER", Path(tsx_res.log_path.replace(".events.jsonl", ".prompt.md")).read_text())
 
+            # 5b) Adding TypeScript to touched module languages activates frontend-only via .guard/config.json (not module dir).
+            _git(repo, "reset", "--hard", saved_topic_head)
+            run_architecture_review(repo, env=env, force=True)
+            cfg_data = json.loads((repo / ".guard/config.json").read_text(encoding="utf-8"))
+            cfg_data["topology"]["modules"][0]["languages"] = ["Python", "TypeScript"]
+            (repo / ".guard/config.json").write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "declare TypeScript language on touched module")
+            lang_plan = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual((lang_plan.mode, lang_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(lang_plan.contract_change_causes, (".guard/config.json",))
+            self.assertEqual(lang_plan.contract_change_details, ("applicable_rules_changed:guard.frontend-only",))
+
+            # 5c) Unrelated rule_scope_globs edit does not suppress actual file trigger (services/a/view.tsx).
+            _git(repo, "reset", "--hard", saved_topic_head)
+            run_architecture_review(repo, env=env, force=True)
+            cfg_data = json.loads((repo / ".guard/config.json").read_text(encoding="utf-8"))
+            cfg_data["review"]["rule_scope_globs"]["tool"] = ["**/scripts/**"]
+            (repo / ".guard/config.json").write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+            (repo / "services/a/view.tsx").write_text("export const View = () => <div />;\n", encoding="utf-8")
+            _git(repo, "add", ".guard/config.json", "services/a/view.tsx")
+            _git(repo, "commit", "-m", "unrelated tool glob change plus frontend file")
+            mixed_plan = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual((mixed_plan.mode, mixed_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(mixed_plan.contract_change_causes, ("services/a/view.tsx",))
+            self.assertEqual(mixed_plan.contract_change_details, ("applicable_rules_changed:guard.frontend-only",))
+
             # 6) Branch-authored applicable rule edit & upstream AGENTS.md metadata edit both fail closed.
             _git(repo, "reset", "--hard", saved_topic_head)
             run_architecture_review(repo, env=env, force=True)
@@ -5132,6 +5158,31 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertFalse((fake_home / ".config").exists())
             stale_repo_cfg.unlink()
 
+            # 2b) Existing read-only ~/.config/the-guard without review-agent.json still selects home config,
+            #     matching execution's mkdir(exist_ok=True) instead of reading stale .git/the-guard-review-agent.json.
+            ro_cfg_dir = fake_home / ".config/the-guard"
+            ro_cfg_dir.mkdir(parents=True)
+            stale_repo_cfg.write_text(
+                json.dumps({
+                    "schema": CONFIG_SCHEMA,
+                    "priority_order": ["claude", "codex"],
+                    "available_providers": ["claude", "codex"],
+                    "provider_binaries": {
+                        "claude": str(fake_bin / "claude"),
+                        "codex": str(fake_bin / "codex"),
+                    },
+                }),
+                encoding="utf-8",
+            )
+            ro_cfg_dir.chmod(0o555)
+            try:
+                ro_dir_plan = plan_architecture_review(repo, env=ro_env)
+                self.assertEqual(ro_dir_plan.provider, "codex")
+                self.assertFalse(invoked_marker.exists())
+            finally:
+                ro_cfg_dir.chmod(0o755)
+                stale_repo_cfg.unlink()
+
             # 3) --plan --reprobe simulates clearing active cooldown in memory without writing config.
             cfg_file = tmp / "review-agent.json"
             cfg_file.write_text(
@@ -5168,26 +5219,60 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertEqual(cfg_file.read_text(encoding="utf-8"), before_cfg)
             self.assertFalse(invoked_marker.exists())
 
-            # 4) Empty provider candidates raises RuntimeError (CLI exit 3) even with --provider set.
+            # 4) Empty provider candidates reaches provider discovery and raises exact diagnostic in Python & CLI.
             empty_env = {
-                "PATH": "",
+                "PATH": "/usr/bin:/bin",
                 "HOME": str(tmp / "no-providers-home"),
                 "THE_GUARD_REVIEW_CONFIG": str(tmp / "missing-agent.json"),
             }
-            with self.assertRaises(RuntimeError):
-                plan_architecture_review(repo, explicit_provider="codex", env=empty_env)
-            out, err = StringIO(), StringIO()
             with (
-                mock.patch.dict(os.environ, empty_env, clear=True),
-                redirect_stdout(out),
-                redirect_stderr(err),
+                mock.patch.object(review_provider, "_find_provider_binary", return_value=None),
+                mock.patch(
+                    "the_guard.review.engine.resolve_provider_order",
+                    wraps=review_provider.resolve_provider_order,
+                ) as spy_resolve,
             ):
-                code = review_main(
-                    ["--repo-root", str(repo), "--plan", "--provider", "codex", "--json"],
-                    _from_root_cli=True,
-                )
-            self.assertEqual(code, 3)
-            self.assertIn("CHECKER_UNAVAILABLE", err.getvalue())
+                with self.assertRaisesRegex(RuntimeError, "No available architecture review CLI"):
+                    plan_architecture_review(repo, explicit_provider="codex", env=empty_env)
+                self.assertEqual(spy_resolve.call_count, 1)
+
+                out, err = StringIO(), StringIO()
+                with (
+                    mock.patch.dict(os.environ, empty_env, clear=True),
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    code = review_main(
+                        ["--repo-root", str(repo), "--plan", "--provider", "codex", "--json"],
+                        _from_root_cli=True,
+                    )
+                self.assertEqual(code, 3)
+                self.assertIn("No available architecture review CLI", err.getvalue())
+                self.assertEqual(spy_resolve.call_count, 2)
+
+            # 5) Committed custom main_branch ("trunk") is shared by both plan_architecture_review and run_architecture_review.
+            trunk_repo, _ = self._init_repo(tmp / "trunk-case")
+            _git(trunk_repo, "branch", "-m", "main", "trunk")
+            _git(trunk_repo, "push", "-u", "origin", "trunk")
+            _git(trunk_repo, "checkout", "trunk")
+            (trunk_repo / ".guard").mkdir(exist_ok=True)
+            (trunk_repo / ".guard/config.json").write_text(
+                json.dumps({"main_branch": "trunk"}, indent=2) + "\n", encoding="utf-8"
+            )
+            _git(trunk_repo, "add", ".guard/config.json")
+            _git(trunk_repo, "commit", "-m", "configure trunk default base")
+            _git(trunk_repo, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+            _git(trunk_repo, "update-ref", "-d", "refs/remotes/origin/main")
+            _git(trunk_repo, "checkout", "-B", "topic", "trunk")
+            (trunk_repo / "services/a").mkdir(parents=True)
+            (trunk_repo / "services/a/main.py").write_text("x = 1\n", encoding="utf-8")
+            _git(trunk_repo, "add", "services/a/main.py")
+            _git(trunk_repo, "commit", "-m", "topic change against trunk")
+            trunk_env, _ = self._make_fake_claude_env(tmp / "trunk-env")
+            trunk_plan = plan_architecture_review(trunk_repo, env={**trunk_env, "FAIL_IF_INVOKED": "1"})
+            trunk_run = run_architecture_review(trunk_repo, env=trunk_env)
+            self.assertEqual(trunk_plan.merge_base, trunk_run.merge_base)
+            self.assertEqual((trunk_plan.mode, trunk_run.mode), ("full", "full"))
 
     def test_prompt_budget_overflow_attributes_exact_omitted_item_and_batches_rule_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as td:

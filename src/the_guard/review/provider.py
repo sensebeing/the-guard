@@ -40,8 +40,13 @@ from .session import (
 ISOLATED_CODEX_HOME_MAX_AGE_SECONDS = 24 * 3600
 
 
-def _directory_is_creatable(directory: Path) -> bool:
-    current = directory
+def _directory_is_usable(directory: Path) -> bool:
+    """Match mkdir(parents=True, exist_ok=True) reachability without mutating disk."""
+    if directory.is_dir():
+        return True
+    if directory.exists():
+        return False
+    current = directory.parent
     while not current.exists():
         parent = current.parent
         if parent == current:
@@ -60,7 +65,7 @@ def _config_file_path(
     home = Path(eff_env.get("HOME", str(Path.home())))
     candidate = home / ".config" / "the-guard" / "review-agent.json"
     if not create_parent:
-        if candidate.is_file() or _directory_is_creatable(candidate.parent):
+        if candidate.is_file() or _directory_is_usable(candidate.parent):
             return candidate
         return git_common_dir(repo_root) / "the-guard-review-agent.json"
     try:
