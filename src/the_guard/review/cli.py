@@ -18,7 +18,7 @@ from ..policy import PolicyError, load_policy
 from ..topology import run_topology_guard, check_contract_drift
 from .contract import PROVIDERS, BlockingFinding, validate_review_output
 from .session import ReviewResult, compute_review_contract_digest
-from .engine import run_architecture_review
+from .engine import ReviewPlan, plan_architecture_review, run_architecture_review
 from .provider import probe_environment, resolve_provider_order
 from .repository import (
     collect_review_scope,
@@ -46,8 +46,55 @@ def _parse_provider_model(value: str) -> tuple[str, dict[str, str]]:
 def should_update_after_review(command: str, exit_code: int | None) -> bool:
     return (
         exit_code in {0, 2}
+        and command != "--plan"
         and (not command or command.startswith("-") or command in {"run", "check-push"})
     )
+
+
+def _format_review_plan(plan: ReviewPlan) -> str:
+    lines = [
+        f"## Architecture Review Plan: {plan.mode}",
+        "",
+        f"- mode: {plan.mode}",
+        f"- provider: {plan.provider or 'unavailable'}",
+    ]
+    if plan.full_review_reason:
+        lines.append(f"- full_review_reason: {plan.full_review_reason}")
+    lines.append(
+        f"- will_fallback_from_prior_session: {'yes' if plan.will_fallback_from_prior_session else 'no'}"
+    )
+    if plan.prior_provider:
+        lines.append(f"- prior_provider: {plan.prior_provider}")
+    if plan.prior_head_sha:
+        lines.append(f"- prior_head_sha: {plan.prior_head_sha[:12]}")
+    lines.extend([
+        f"- head_sha: {plan.head_sha[:12]}",
+        f"- merge_base: {plan.merge_base[:12]}",
+        f"- patch_digest: {plan.patch_digest[:12]}",
+        f"- reviewable_file_count: {plan.reviewable_file_count}",
+        f"- incremental_file_count: {plan.incremental_file_count}",
+    ])
+    if plan.contract_change_causes:
+        lines.append(
+            f"- contract_change_causes: {', '.join(plan.contract_change_causes)}"
+        )
+    if plan.contract_change_details:
+        lines.append(
+            f"- contract_change_details: {', '.join(plan.contract_change_details)}"
+        )
+    if plan.will_fallback_from_prior_session:
+        reason_text = plan.full_review_reason or "unknown"
+        detail_suffix = (
+            f" ({', '.join(plan.contract_change_details)})"
+            if plan.contract_change_details
+            else ""
+        )
+        lines.extend([
+            "",
+            f"WARNING: warm prior session will fall back to a cold full review "
+            f"(reason={reason_text}{detail_suffix}).",
+        ])
+    return "\n".join(lines)
 
 
 def _warn_if_explicit_base_behind_origin(root: Path, explicit_base: str | None) -> None:
@@ -109,6 +156,11 @@ def main(argv: list[str] | None = None, *, _from_root_cli: bool = False) -> int:
         if name == "run":
             p.add_argument("--provider", choices=PROVIDERS)
             p.add_argument("--force", action="store_true")
+            p.add_argument(
+                "--plan",
+                action="store_true",
+                help="Inspect the review execution plan without invoking a reviewer or writing state",
+            )
             p.add_argument("--note", "--rebuttal", default="")
             p.add_argument("--github-pr", default=None, help="Publish attributable review to GitHub PR (owner/repo#number or URL)")
             p.add_argument("--github-dry-run", action="store_true")
@@ -133,12 +185,22 @@ def main(argv: list[str] | None = None, *, _from_root_cli: bool = False) -> int:
         exit_code = _run_review(args, root)
         return exit_code
     finally:
-        if not _from_root_cli and should_update_after_review(args.command, exit_code):
+        if (
+            not _from_root_cli
+            and not getattr(args, "plan", False)
+            and should_update_after_review(args.command, exit_code)
+        ):
             maybe_trigger_background_auto_update(active_repo_root=root)
 
 
 def _run_review(args: argparse.Namespace, root: Path) -> int:
     try:
+        if args.command == "run" and args.plan and args.github_pr:
+            print(
+                "guard review: --plan cannot be combined with --github-pr.",
+                file=sys.stderr,
+            )
+            return 2
         head_ref = args.head if args.command == "check-push" else "HEAD"
         config = load_config(root, revision=head_ref if args.command == "check-push" else None)
         main_branch = args.main_branch or config.main_branch
@@ -292,6 +354,56 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
             else:
                 print(detail, file=sys.stderr)
             return 2
+        if args.plan:
+            if static_findings:
+                plan = ReviewPlan(
+                    mode="static",
+                    full_review_reason="",
+                    contract_change_causes=(),
+                    contract_change_details=(),
+                    will_fallback_from_prior_session=False,
+                    provider="static",
+                    prior_provider="",
+                    prior_head_sha="",
+                    head_sha=scope.head_sha,
+                    merge_base=scope.merge_base,
+                    patch_digest=scope.patch_digest,
+                    reviewable_file_count=len(scope.reviewable_files),
+                    incremental_file_count=0,
+                )
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                **asdict(plan),
+                                "static_findings": [asdict(f) for f in static_findings],
+                            },
+                            indent=2,
+                        )
+                    )
+                else:
+                    for finding in static_findings:
+                        print(
+                            f"{finding.path}:{finding.line}: {finding.rule_id}: {finding.message}",
+                            file=sys.stderr,
+                        )
+                    print(_format_review_plan(plan), file=sys.stderr)
+                return 2
+            plan = plan_architecture_review(
+                root,
+                scope=scope,
+                config=snapshot_config,
+                policy=snapshot_policy,
+                main_branch=main_branch,
+                explicit_provider=args.provider,
+                force=args.force,
+                reviewer_note=args.note,
+            )
+            if args.json:
+                print(json.dumps(asdict(plan), indent=2))
+            else:
+                print(_format_review_plan(plan))
+            return 0
         if static_findings:
             result = ReviewResult(
                 verdict="NO-GO",

@@ -6,7 +6,7 @@ Contract: incremental sessions bind reviewed scope and patch IDs; invalid contin
 from __future__ import annotations
 
 from dataclasses import replace
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -16,6 +16,8 @@ import sys
 import tempfile
 from unittest import mock
 
+from the_guard.review import ReviewPlan, plan_architecture_review
+from the_guard.review.cli import main as review_main
 from the_guard.review.engine import (
     build_review_prompt,
     collect_incremental_scope,
@@ -4624,3 +4626,347 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                         run_architecture_review(
                             repo, scope=bad_scope, config=bad_cfg, policy=base_policy, env=fail_env
                         )
+
+    def test_session_invalidation_attributes_exact_root_config_cause_excluding_blueprints_and_module_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, first = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            (repo / "ARCHITECTURE.md").write_text("# Root Architecture\nBaseline.\n", encoding="utf-8")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["architecture_docs"] = ["ARCHITECTURE.md"]
+            cfg["topology"]["layers"] = {"domain": ["domain"]}
+            for mod in cfg["topology"]["modules"]:
+                mod["layer"] = "domain"
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", "ARCHITECTURE.md", ".guard/config.json")
+            _git(repo, "commit", "-m", "add architecture blueprint and layers")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            warm = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((warm.verdict, warm.mode), ("GO", "full"))
+
+            # 1) Modifying touched module role + ARCHITECTURE.md + touched module CLAUDE.md stays incremental.
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["modules"][0]["role"] = "refined feature owner"
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            (repo / "ARCHITECTURE.md").write_text("# Root Architecture\nUpdated overview.\n", encoding="utf-8")
+            (repo / "services/a/CLAUDE.md").write_text("a updated boundary\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "edit role, ARCHITECTURE.md, and module CLAUDE.md")
+
+            inc_plan = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual(inc_plan.mode, "incremental")
+            self.assertEqual(inc_plan.full_review_reason, "")
+            self.assertEqual(inc_plan.contract_change_causes, ())
+            self.assertEqual(inc_plan.contract_change_details, ())
+            self.assertFalse(inc_plan.will_fallback_from_prior_session)
+
+            inc_res = run_architecture_review(repo, env=env)
+            self.assertEqual(inc_res.mode, "incremental")
+            self.assertEqual(inc_res.session_id, warm.session_id)
+
+            # 2) Modifying topology.layers + ARCHITECTURE.md + touched module CLAUDE.md invalidates
+            #    with ONLY .guard/config.json in causes and root_config:topology.layers in details.
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["layers"]["surface"] = ["domain", "surface"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            (repo / "ARCHITECTURE.md").write_text("# Root Architecture\nSecond overview edit.\n", encoding="utf-8")
+            (repo / "services/a/CLAUDE.md").write_text("a second boundary edit\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "edit topology.layers alongside ARCHITECTURE.md and CLAUDE.md")
+
+            fallback_plan = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual(fallback_plan.mode, "full")
+            self.assertEqual(fallback_plan.full_review_reason, "contract_changed")
+            self.assertTrue(fallback_plan.will_fallback_from_prior_session)
+            self.assertEqual(fallback_plan.contract_change_causes, (".guard/config.json",))
+            self.assertIn("root_config:topology.layers", fallback_plan.contract_change_details)
+            self.assertNotIn("ARCHITECTURE.md", fallback_plan.contract_change_causes)
+            self.assertNotIn("services/a/CLAUDE.md", fallback_plan.contract_change_causes)
+
+            stderr = StringIO()
+            with redirect_stderr(stderr):
+                fallback_res = run_architecture_review(repo, env=env)
+            self.assertEqual(fallback_res.mode, "full")
+            self.assertIn("root_config:topology.layers", stderr.getvalue())
+            self.assertNotIn("ARCHITECTURE.md", stderr.getvalue())
+            self.assertNotIn("services/a/CLAUDE.md", stderr.getvalue())
+
+            meta = json.loads(Path(fallback_res.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual(meta["full_review_reason"], "contract_changed")
+            self.assertEqual(meta["contract_change_causes"], [".guard/config.json"])
+            self.assertEqual(meta["contract_change_details"], ["root_config:topology.layers"])
+            entries = (Path(fallback_res.log_path).parent / "index.jsonl").read_text().splitlines()
+            last_entry = json.loads(entries[-1])
+            self.assertEqual(last_entry["contract_change_causes"], [".guard/config.json"])
+            self.assertEqual(last_entry["contract_change_details"], ["root_config:topology.layers"])
+
+    def test_prompt_context_unavailable_records_prompt_context_details_without_blaming_unrelated_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            (repo / "ARCHITECTURE.md").write_text("# Root Architecture\nBaseline.\n", encoding="utf-8")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["architecture_docs"] = ["ARCHITECTURE.md"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", "ARCHITECTURE.md", ".guard/config.json")
+            _git(repo, "commit", "-m", "add architecture blueprint")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            warm = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((warm.verdict, warm.mode), ("GO", "full"))
+
+            # Branch edits ARCHITECTURE.md, services/a/CLAUDE.md, and code; upstream edits applicable rule >8000 chars.
+            _git(repo, "switch", "main")
+            ssot = repo / "docs/standards/rules/single-source-of-truth.md"
+            ssot.write_text(ssot.read_text(encoding="utf-8") + ("Expanded rule clause.\n" * 450), encoding="utf-8")
+            _git(repo, "commit", "-am", "large upstream rule edit")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "ARCHITECTURE.md").write_text("# Root Architecture\nTouched blueprint.\n", encoding="utf-8")
+            (repo / "services/a/CLAUDE.md").write_text("a updated boundary\n", encoding="utf-8")
+            (repo / "services/a/main.py").write_text("value = 99\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "touch blueprint, module doc, and code after large rule edit")
+
+            rule_plan = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual(rule_plan.mode, "full")
+            self.assertEqual(rule_plan.full_review_reason, "contract_changed")
+            self.assertTrue(rule_plan.will_fallback_from_prior_session)
+            self.assertEqual(
+                rule_plan.contract_change_causes,
+                ("docs/standards/rules/single-source-of-truth.md",),
+            )
+            self.assertTrue(
+                any(d.startswith("prompt_context:") and "8000" in d for d in rule_plan.contract_change_details)
+            )
+
+            rule_res = run_architecture_review(repo, env=env)
+            meta = json.loads(Path(rule_res.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual(meta["full_review_reason"], "contract_changed")
+            self.assertEqual(
+                meta["contract_change_causes"],
+                ["docs/standards/rules/single-source-of-truth.md"],
+            )
+            self.assertEqual(meta["contract_change_details"], list(rule_plan.contract_change_details))
+
+            # Generic _PriorModuleContextUnavailable falls back with prompt_context cause/detail,
+            # never dragging in ARCHITECTURE.md or services/a/CLAUDE.md.
+            (repo / "ARCHITECTURE.md").write_text("# Root Architecture\nAnother edit.\n", encoding="utf-8")
+            (repo / "services/a/CLAUDE.md").write_text("a another edit\n", encoding="utf-8")
+            (repo / "services/a/main.py").write_text("value = 100\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "modify docs and code")
+
+            with mock.patch(
+                "the_guard.review.engine.build_incremental_review_prompt",
+                side_effect=_PriorModuleContextUnavailable("synthetic prompt context failure"),
+            ):
+                generic_plan = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+                self.assertEqual(generic_plan.mode, "full")
+                self.assertEqual(generic_plan.full_review_reason, "contract_changed")
+                self.assertEqual(generic_plan.contract_change_causes, ("prompt_context",))
+                self.assertEqual(
+                    generic_plan.contract_change_details,
+                    ("prompt_context:synthetic prompt context failure",),
+                )
+                generic_res = run_architecture_review(repo, env=env)
+            meta = json.loads(Path(generic_res.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual(meta["contract_change_causes"], ["prompt_context"])
+            self.assertEqual(
+                meta["contract_change_details"],
+                ["prompt_context:synthetic prompt context failure"],
+            )
+
+    def test_review_plan_cli_is_readonly_matches_execution_and_rejects_github_pr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo, _ = self._init_repo(tmp)
+            env, calls_file = self._make_fake_claude_env(tmp)
+
+            def snapshot_state() -> dict[str, set[str]]:
+                git_dir = repo / ".git"
+                logs_dir = Path(env["THE_GUARD_REVIEW_LOG_DIR"])
+                cfg_file = Path(env["THE_GUARD_REVIEW_CONFIG"])
+                return {
+                    "logs": {p.name for p in logs_dir.glob("*")} if logs_dir.exists() else set(),
+                    "receipts": {p.name for p in (git_dir / "the-guard-receipts").glob("*")} if (git_dir / "the-guard-receipts").exists() else set(),
+                    "sessions": {p.name for p in (git_dir / "the-guard-sessions").glob("*")} if (git_dir / "the-guard-sessions").exists() else set(),
+                    "provider_cfg": {cfg_file.read_text(encoding="utf-8")} if cfg_file.exists() else set(),
+                    "calls": {calls_file.read_text(encoding="utf-8")} if calls_file.exists() else set(),
+                }
+
+            def run_plan_cli(*extra: str) -> tuple[int, str, str]:
+                out, err = StringIO(), StringIO()
+                with (
+                    mock.patch.dict(os.environ, {**env, "FAIL_IF_INVOKED": "1"}, clear=True),
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    code = review_main(["--repo-root", str(repo), "--plan", *extra], _from_root_cli=True)
+                return code, out.getvalue(), err.getvalue()
+
+            # 1) Reject --plan combined with --github-pr cleanly.
+            before = snapshot_state()
+            code, _, err_text = run_plan_cli("--github-pr", "sensebeing/the-guard#1")
+            self.assertEqual(code, 2)
+            self.assertIn("--plan cannot be combined with --github-pr", err_text)
+            self.assertEqual(snapshot_state(), before)
+
+            # 2) Exempt change -> mode="exempt", zero writes (even before review-agent.json exists).
+            (repo / "README.md").write_text("docs only\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "docs only change")
+            before = snapshot_state()
+            code, out_text, _ = run_plan_cli("--json")
+            self.assertEqual(code, 0)
+            exempt_payload = json.loads(out_text)
+            self.assertEqual(exempt_payload["mode"], "exempt")
+            self.assertEqual(exempt_payload["provider"], "exempt")
+            self.assertFalse(exempt_payload["will_fallback_from_prior_session"])
+            self.assertEqual(snapshot_state(), before)
+
+            # 3) Cold review (no_prior_session) with NO review-agent.json on disk -> zero writes!
+            (repo / "services/a").mkdir(parents=True)
+            (repo / "services/a/main.py").write_text("value = 1\n", encoding="utf-8")
+            _git(repo, "add", "services/a/main.py")
+            _git(repo, "commit", "-m", "first code commit")
+            self.assertFalse(Path(env["THE_GUARD_REVIEW_CONFIG"]).exists())
+            before = snapshot_state()
+            code, out_text, _ = run_plan_cli("--json")
+            self.assertEqual(code, 0)
+            cold_payload = json.loads(out_text)
+            self.assertEqual(cold_payload["mode"], "full")
+            self.assertEqual(cold_payload["full_review_reason"], "no_prior_session")
+            self.assertEqual(cold_payload["provider"], "claude")
+            self.assertFalse(cold_payload["will_fallback_from_prior_session"])
+            self.assertEqual(cold_payload["reviewable_file_count"], 1)
+            self.assertEqual(cold_payload["incremental_file_count"], 0)
+            self.assertEqual(snapshot_state(), before)
+
+            first = run_architecture_review(repo, env=env)
+            self.assertEqual((first.verdict, first.mode), ("GO", "full"))
+
+            # 4) Reused receipt -> mode="reused", zero writes.
+            before = snapshot_state()
+            code, out_text, _ = run_plan_cli("--json")
+            self.assertEqual(code, 0)
+            reused_payload = json.loads(out_text)
+            self.assertEqual(reused_payload["mode"], "reused")
+            self.assertEqual(reused_payload["full_review_reason"], "")
+            self.assertEqual(reused_payload["provider"], "claude")
+            self.assertFalse(reused_payload["will_fallback_from_prior_session"])
+            self.assertEqual(snapshot_state(), before)
+
+            # 4b) Rebased carry-forward receipt -> mode="reused" with persist=False (zero writes).
+            _git(repo, "switch", "main")
+            (repo / "UPSTREAM.md").write_text("unrelated upstream note\n", encoding="utf-8")
+            _git(repo, "add", "UPSTREAM.md")
+            _git(repo, "commit", "-m", "unrelated upstream commit")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            before = snapshot_state()
+            code, out_text, _ = run_plan_cli("--json")
+            self.assertEqual(code, 0)
+            carry_payload = json.loads(out_text)
+            self.assertEqual(carry_payload["mode"], "reused")
+            self.assertEqual(carry_payload["provider"], "claude")
+            self.assertFalse(carry_payload["will_fallback_from_prior_session"])
+            self.assertEqual(snapshot_state(), before)
+
+            # 4c) --plan --force -> mode="full", reason="force", zero writes.
+            code, out_text, _ = run_plan_cli("--force", "--json")
+            self.assertEqual(code, 0)
+            force_payload = json.loads(out_text)
+            self.assertEqual(force_payload["mode"], "full")
+            self.assertEqual(force_payload["full_review_reason"], "force")
+            self.assertTrue(force_payload["will_fallback_from_prior_session"])
+            self.assertEqual(force_payload["contract_change_causes"], [])
+            self.assertEqual(force_payload["contract_change_details"], [])
+            self.assertEqual(snapshot_state(), before)
+
+            # 5) Incremental round -> mode="incremental", zero writes, matches actual run.
+            (repo / "services/a/main.py").write_text("value = 2\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "incremental edit")
+            before = snapshot_state()
+            code, out_text, _ = run_plan_cli("--json")
+            self.assertEqual(code, 0)
+            inc_payload = json.loads(out_text)
+            self.assertEqual(inc_payload["mode"], "incremental")
+            self.assertEqual(inc_payload["full_review_reason"], "")
+            self.assertEqual(inc_payload["provider"], "claude")
+            self.assertEqual(inc_payload["prior_provider"], "claude")
+            self.assertEqual(inc_payload["prior_head_sha"], first.head_sha)
+            self.assertEqual(inc_payload["incremental_file_count"], 1)
+            self.assertFalse(inc_payload["will_fallback_from_prior_session"])
+            self.assertEqual(snapshot_state(), before)
+
+            # 5b) Explicit --provider switch -> mode="full", reason="provider_changed", zero writes.
+            home = Path(env["HOME"])
+            (home / ".codex").mkdir(exist_ok=True)
+            (home / ".codex/auth.json").write_text("{}", encoding="utf-8")
+            _write_exec(home / ".local/bin/codex", "#!/bin/sh\nexit 0\n")
+            before = snapshot_state()
+            code, out_text, _ = run_plan_cli("--provider", "codex", "--json")
+            self.assertEqual(code, 0)
+            prov_payload = json.loads(out_text)
+            self.assertEqual(prov_payload["mode"], "full")
+            self.assertEqual(prov_payload["full_review_reason"], "provider_changed")
+            self.assertEqual(prov_payload["provider"], "codex")
+            self.assertEqual(prov_payload["prior_provider"], "claude")
+            self.assertTrue(prov_payload["will_fallback_from_prior_session"])
+            self.assertEqual(snapshot_state(), before)
+
+            second = run_architecture_review(repo, env=env)
+            self.assertEqual((second.verdict, second.mode), ("GO", "incremental"))
+
+            # 6) Contract change -> mode="full", reason="contract_changed", fallback warning in text mode, zero writes.
+            (repo / "AGENTS.md").write_text(
+                (repo / "AGENTS.md").read_text(encoding="utf-8") + "\nRoot policy note.\n",
+                encoding="utf-8",
+            )
+            _git(repo, "commit", "-am", "update root AGENTS.md")
+            before = snapshot_state()
+            code, out_text, _ = run_plan_cli("--json")
+            self.assertEqual(code, 0)
+            changed_payload = json.loads(out_text)
+            self.assertEqual(changed_payload["mode"], "full")
+            self.assertEqual(changed_payload["full_review_reason"], "contract_changed")
+            self.assertTrue(changed_payload["will_fallback_from_prior_session"])
+            self.assertEqual(changed_payload["contract_change_causes"], ["AGENTS.md"])
+            self.assertEqual(changed_payload["contract_change_details"], ["root_doc:AGENTS.md"])
+            code_txt, txt_out, _ = run_plan_cli()
+            self.assertEqual(code_txt, 0)
+            self.assertIn("WARNING: warm prior session will fall back to a cold full review", txt_out)
+            self.assertIn("root_doc:AGENTS.md", txt_out)
+            self.assertEqual(snapshot_state(), before)
+
+            # 7) Deterministic static failure -> mode="static", exit 2, static_findings reported, zero writes.
+            (repo / ".guard").mkdir(exist_ok=True)
+            (repo / ".guard/config.json").write_text(json.dumps({
+                "topology": {
+                    "enforce_module_dependencies": True,
+                    "modules": [
+                        {"path": "services/a", "languages": ["Python"], "dependencies": [], "role": "service a"},
+                        {"path": "services/b", "languages": ["Python"], "dependencies": [], "role": "service b"},
+                    ],
+                },
+            }, indent=2) + "\n", encoding="utf-8")
+            (repo / "services/b").mkdir(parents=True)
+            (repo / "services/b/helper.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "services/a/main.py").write_text("import services.b.helper\nvalue = 3\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "introduce forbidden dependency")
+            before = snapshot_state()
+            code, out_text, _ = run_plan_cli("--json")
+            self.assertEqual(code, 2)
+            static_payload = json.loads(out_text)
+            self.assertEqual(static_payload["mode"], "static")
+            self.assertEqual(static_payload["provider"], "static")
+            self.assertTrue(static_payload["static_findings"])
+            self.assertEqual(snapshot_state(), before)

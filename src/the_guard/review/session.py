@@ -461,7 +461,145 @@ def applicable_policy_rules(
     )
 
 
-def session_config_invalidated(
+@dataclass(frozen=True)
+class SessionContractInvalidation:
+    """Exact repository paths and structured causes invalidating warm session continuation."""
+
+    causes: tuple[str, ...] = ()
+    details: tuple[str, ...] = ()
+
+    @property
+    def invalidated(self) -> bool:
+        return bool(self.causes or self.details)
+
+
+def root_config_projection_diff_keys(
+    prior_config: GuardConfig, curr_config: GuardConfig,
+) -> tuple[str, ...]:
+    """Return dotted root-config keys whose session projection changed."""
+    prior_root = _root_config_projection(prior_config)
+    curr_root = _root_config_projection(curr_config)
+    changed: list[str] = []
+    for key in sorted(prior_root.keys() | curr_root.keys()):
+        prior_val = prior_root.get(key)
+        curr_val = curr_root.get(key)
+        if prior_val == curr_val:
+            continue
+        if (
+            key in {"topology", "review"}
+            and isinstance(prior_val, dict)
+            and isinstance(curr_val, dict)
+        ):
+            for subkey in sorted(prior_val.keys() | curr_val.keys()):
+                if prior_val.get(subkey) != curr_val.get(subkey):
+                    changed.append(f"{key}.{subkey}")
+        else:
+            changed.append(key)
+    return tuple(changed)
+
+
+def _rule_structural_payload(rule: Rule) -> dict[str, Any]:
+    payload = asdict(rule)
+    payload.pop("detail_body", None)
+    return payload
+
+
+def diagnose_session_root_contract_invalidation(
+    repo_root: Path,
+    prior_scope: ReviewScope,
+    prior_config: GuardConfig,
+    prior_policy: Policy,
+    prior_touched: Collection[str],
+    scope: ReviewScope,
+    config: GuardConfig,
+    policy: Policy,
+    touched: Collection[str],
+) -> SessionContractInvalidation:
+    """Identify exact paths and structured causes behind a session_contract_digest mismatch."""
+    causes: list[str] = []
+    details: list[str] = []
+
+    def _add_cause(path: str) -> None:
+        if path and path not in causes:
+            causes.append(path)
+
+    def _add_detail(tag: str) -> None:
+        if tag and tag not in details:
+            details.append(tag)
+
+    for key in root_config_projection_diff_keys(prior_config, config):
+        _add_cause(".guard/config.json")
+        _add_detail(f"root_config:{key}")
+
+    prior_root_docs = _snapshot_document_bodies(
+        repo_root,
+        root_contract_document_paths(prior_config),
+        prior_scope.head_sha,
+        config=prior_config,
+    )
+    curr_root_docs = _snapshot_document_bodies(
+        repo_root,
+        root_contract_document_paths(config),
+        scope.head_sha,
+        config=config,
+    )
+    for path in sorted(prior_root_docs.keys() | curr_root_docs.keys()):
+        if prior_root_docs.get(path) != curr_root_docs.get(path):
+            _add_cause(path)
+            _add_detail(f"root_doc:{path}")
+
+    prior_rules = applicable_policy_rules(
+        prior_policy, prior_scope, prior_config, prior_touched,
+        repo_root=repo_root, revision=prior_scope.head_sha,
+    )
+    curr_rules = applicable_policy_rules(
+        policy, scope, config, touched,
+        repo_root=repo_root, revision=scope.head_sha,
+    )
+    if prior_policy.schema != policy.schema:
+        _add_cause(config.manifest_file)
+        _add_detail("applicable_rules_changed:manifest_schema")
+
+    prior_by_id = {rule.id: rule for rule in prior_rules}
+    curr_by_id = {rule.id: rule for rule in curr_rules}
+    rule_scope_globs_changed = (
+        prior_config.review.get("rule_scope_globs")
+        != config.review.get("rule_scope_globs")
+    )
+    if rule_scope_globs_changed and prior_by_id.keys() != curr_by_id.keys():
+        _add_cause(".guard/config.json")
+        _add_detail("review_selector:rule_scope_globs")
+
+    manifest_changed = config.manifest_file in causes
+    for rule_id in sorted(prior_by_id.keys() | curr_by_id.keys()):
+        prior_rule = prior_by_id.get(rule_id)
+        curr_rule = curr_by_id.get(rule_id)
+        if prior_rule is None or curr_rule is None:
+            _add_detail(f"applicable_rules_changed:{rule_id}")
+            if not manifest_changed and not rule_scope_globs_changed:
+                rule_obj = curr_rule if curr_rule is not None else prior_rule
+                assert rule_obj is not None
+                _add_cause(rule_obj.details or config.manifest_file)
+        elif _rule_structural_payload(prior_rule) != _rule_structural_payload(curr_rule):
+            _add_detail(f"applicable_rules_changed:{rule_id}")
+            _add_cause(config.manifest_file)
+
+    if not details and [rule.id for rule in prior_rules] != [rule.id for rule in curr_rules]:
+        _add_cause(config.manifest_file)
+        _add_detail("applicable_rules_changed")
+
+    if not causes and not details:
+        return SessionContractInvalidation(
+            causes=("contract_version_or_legacy",),
+            details=("contract_version_or_legacy",),
+        )
+    return SessionContractInvalidation(
+        causes=tuple(causes[:5]) if causes else ("contract_version_or_legacy",),
+        details=tuple(details),
+    )
+
+
+def evaluate_session_config_invalidation(
     prior_base_config: GuardConfig,
     prior_config: GuardConfig,
     curr_base_config: GuardConfig,
@@ -472,19 +610,28 @@ def session_config_invalidated(
     upstream: set[str],
     downstream: set[str],
     same_merge_base: bool,
-) -> bool:
-    """Return True when config changes invalidate warm session continuation."""
+) -> SessionContractInvalidation:
+    """Return exact invalidation causes and details when config changes break warm continuation."""
     prior_delta = branch_config_delta(prior_base_config, prior_config)
     curr_delta = branch_config_delta(curr_base_config, curr_config)
+    details: list[str] = []
 
-    if prior_delta.changed_review_selectors != curr_delta.changed_review_selectors:
-        return True
+    for key in sorted(
+        prior_delta.changed_review_selectors.keys()
+        | curr_delta.changed_review_selectors.keys()
+    ):
+        if prior_delta.changed_review_selectors.get(
+            key
+        ) != curr_delta.changed_review_selectors.get(key):
+            details.append(f"review_selector:{key}")
 
-    for module_path in (
-        prior_delta.changed_modules.keys() | curr_delta.changed_modules.keys()
-    ) - owned:
-        if prior_delta.changed_modules.get(module_path) != curr_delta.changed_modules.get(module_path):
-            return True
+    for module_path in sorted(
+        (prior_delta.changed_modules.keys() | curr_delta.changed_modules.keys()) - owned
+    ):
+        if prior_delta.changed_modules.get(
+            module_path
+        ) != curr_delta.changed_modules.get(module_path):
+            details.append(f"non_owned_module:{module_path}")
 
     outside_modules = {
         module["path"]
@@ -515,7 +662,7 @@ def session_config_invalidated(
 
     for key in _SCOPED_RULE_KEYS:
         if _non_owned_rule_delta(prior_delta, key) != _non_owned_rule_delta(curr_delta, key):
-            return True
+            details.append(f"non_owned_rule:{key}")
 
     if not same_merge_base:
         prior_upstream_projection = _scoped_config_payload(
@@ -537,9 +684,14 @@ def session_config_invalidated(
             include_neighbour_roles=False,
         )
         if prior_upstream_projection != curr_upstream_projection:
-            return True
+            details.append("upstream_base_config")
 
-    return False
+    if not details:
+        return SessionContractInvalidation()
+    return SessionContractInvalidation(
+        causes=(".guard/config.json",),
+        details=tuple(details),
+    )
 
 
 def scoped_contract_document_paths(
@@ -1251,6 +1403,7 @@ class ReviewRunLogger:
         model: str = "",
         effort: str = "",
         contract_change_causes: tuple[str, ...] = (),
+        contract_change_details: tuple[str, ...] = (),
         env: dict[str, str] | None = None,
     ) -> None:
         self.worktree = str(worktree_path.resolve())
@@ -1270,6 +1423,7 @@ class ReviewRunLogger:
         self.effort = effort
         self.prompt_bytes = len(prompt.encode("utf-8"))
         self.contract_change_causes = contract_change_causes
+        self.contract_change_details = contract_change_details
         self.started_at = datetime.now(UTC).isoformat()
         self._start_mono = time.monotonic()
 
@@ -1472,6 +1626,8 @@ class ReviewRunLogger:
             payload["effort"] = self.effort
         if self.contract_change_causes:
             payload["contract_change_causes"] = list(self.contract_change_causes)
+        if self.contract_change_details:
+            payload["contract_change_details"] = list(self.contract_change_details)
         try:
             serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
             self.meta_path.write_text(serialized, encoding="utf-8")
