@@ -70,6 +70,7 @@ from .session import (
     ReviewRunLogger,
     ReviewSessionState,
     SessionContractInvalidation,
+    append_bounded_cause,
     applicable_policy_rule_evidence,
     compute_session_contract_digest,
     diagnose_applicable_rule_transition,
@@ -268,14 +269,16 @@ def _evaluate_session_contract_invalidation(
         )
 
     causes: list[str] = []
+    seen_causes: set[str] = set()
     details: list[str] = []
+    seen_details: set[str] = set()
 
-    def _add_cause(path: str) -> None:
-        if path and path not in causes:
-            causes.append(path)
+    def _add_cause(path: str) -> bool:
+        return append_bounded_cause(causes, seen_causes, path)
 
     def _add_detail(tag: str) -> None:
-        if tag and tag not in details:
+        if tag and tag not in seen_details:
+            seen_details.add(tag)
             details.append(tag)
 
     prior_changed = set(prior_scope.changed_files)
@@ -323,25 +326,34 @@ def _evaluate_session_contract_invalidation(
     }
     changed_branch_files = set(scope.changed_files)
     changed_detail_rules: list[tuple[str, Any]] = []
-    for rule_id, (curr_rule, curr_ev) in curr_applicable.items():
+    for rule_id in sorted(prior_applicable.keys() | curr_applicable.keys()):
         prior_entry = prior_applicable.get(rule_id)
-        if prior_entry is None:
+        curr_entry = curr_applicable.get(rule_id)
+        if prior_entry is None or curr_entry is None:
+            added = curr_entry is not None
+            entry = curr_entry if added else prior_entry
+            assert entry is not None
+            rule_obj, rule_ev = entry
             trans_causes, trans_details = diagnose_applicable_rule_transition(
-                curr_rule,
-                curr_ev,
+                rule_obj,
+                rule_ev,
                 prior_config=prior_config,
                 curr_config=config,
                 prior_scope=prior_scope,
                 curr_scope=scope,
-                added=True,
+                prior_touched=prior_touched,
+                curr_touched=touched,
+                added=added,
                 manifest_changed=False,
             )
             for path in trans_causes:
-                _add_cause(path)
+                if _add_cause(path):
+                    break
             for tag in trans_details:
                 _add_detail(tag)
             continue
         prior_rule, _ = prior_entry
+        curr_rule, _ = curr_entry
         if prior_rule.detail_body != curr_rule.detail_body:
             changed_detail_rules.append((rule_id, curr_rule))
 
@@ -382,7 +394,7 @@ def _evaluate_session_contract_invalidation(
     if not causes and not details:
         return SessionContractInvalidation()
     return SessionContractInvalidation(
-        causes=tuple(causes[:5]) if causes else ("contract_version_or_legacy",),
+        causes=tuple(causes) if causes else ("contract_version_or_legacy",),
         details=tuple(details),
     )
 
@@ -415,7 +427,10 @@ def _resolve_review_target(
     scope: ReviewScope | None = None,
     config: GuardConfig | None = None,
 ) -> tuple[ReviewScope, GuardConfig, str]:
-    """Resolve target ref once to an immutable SHA and load its committed config and scope."""
+    """Resolve target ref once to an immutable SHA and load its committed config and scope.
+
+    Preloaded ``config`` is reused only when paired with a snapshot-bound ``scope``.
+    """
     if scope is not None:
         contract_config = (
             config
@@ -424,9 +439,7 @@ def _resolve_review_target(
         )
         return scope, contract_config, main_branch or contract_config.main_branch
     head_sha = resolve_commit_sha(repo_root, head_ref)
-    contract_config = (
-        config if config is not None else load_config(repo_root, revision=head_sha)
-    )
+    contract_config = load_config(repo_root, revision=head_sha)
     eff_main_branch = main_branch or contract_config.main_branch
     resolved_scope = collect_review_scope(
         repo_root,
@@ -447,6 +460,7 @@ def evaluate_snapshot_preflight(
     policy: Policy | None = None,
 ) -> SnapshotPreflight:
     """Single owner for snapshot-bound scope, policy, and deterministic static checks."""
+    snapshot_bound = scope is not None
     resolved_scope, contract_config, eff_main_branch = _resolve_review_target(
         repo_root,
         head_ref=head_ref,
@@ -456,7 +470,7 @@ def evaluate_snapshot_preflight(
     )
     eff_policy = (
         policy
-        if policy is not None
+        if snapshot_bound and policy is not None
         else load_policy(repo_root, revision=resolved_scope.head_sha, config=contract_config)
     )
     static_findings = tuple([
@@ -502,6 +516,7 @@ def _prepare_review_execution(
     resolve_providers: bool,
 ) -> _PreparedReview:
     eff_note = _sanitize_reviewer_note(reviewer_note)
+    snapshot_bound = scope is not None
     scope, contract_config, _ = _resolve_review_target(
         repo_root,
         main_branch=main_branch,
@@ -531,7 +546,7 @@ def _prepare_review_execution(
 
     policy = (
         policy
-        if policy is not None
+        if snapshot_bound and policy is not None
         else load_policy(repo_root, revision=scope.head_sha, config=contract_config)
     )
     allowed_rule_ids = tuple(rule.id for rule in policy.rules)

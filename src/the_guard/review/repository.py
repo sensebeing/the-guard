@@ -419,9 +419,18 @@ def _is_boundary_refresh_round(
 
 def resolve_commit_sha(repo_root: Path, head_ref: str = "HEAD") -> str:
     """Resolve a commit ref once into an immutable commit SHA."""
-    return _git_text(
-        repo_root, "rev-parse", "--verify", "--end-of-options", f"{head_ref}^{{commit}}"
-    )
+    try:
+        resolved = _git_text(
+            repo_root, "rev-parse", "--verify", "--end-of-options", f"{head_ref}^{{commit}}"
+        )
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise ValueError(
+            f"Cannot resolve commit '{head_ref}': {err or f'git exited {exc.returncode}'}"
+        ) from exc
+    if not resolved:
+        raise ValueError(f"Cannot resolve commit '{head_ref}'")
+    return resolved
 
 
 def collect_review_scope(

@@ -20,9 +20,11 @@ from the_guard import auto_update, cli as root_cli
 from the_guard.review import ReviewPlan, documents as review_docs, plan_architecture_review, provider as review_provider, session
 from the_guard.review.cli import main as review_main, should_update_after_review
 from the_guard.review.engine import (
+    _evaluate_session_contract_invalidation,
     build_review_prompt,
     collect_incremental_scope,
     collect_review_scope,
+    evaluate_snapshot_preflight,
     load_review_session,
     resolve_or_carry_forward_receipt,
     run_architecture_review,
@@ -5398,4 +5400,292 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertEqual(
                 set(plan_d.contract_change_causes),
                 {"docs/standards/rules/single-source-of-truth.md", "docs/standards/rules/rule-two.md"},
+            )
+
+    def test_unbound_caller_config_cannot_bypass_committed_base_or_selectors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo, _ = self._init_repo(tmp)
+            (repo / ".guard").mkdir(exist_ok=True)
+            (repo / ".guard/config.json").write_text(
+                json.dumps(
+                    {"main_branch": "main", "review": {"extra_reviewable_paths": ["docs/special.txt"]}},
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs/special.txt").write_text("committed extra reviewable artifact\n", encoding="utf-8")
+            _git(repo, "add", ".guard/config.json", "docs/special.txt")
+            _git(repo, "commit", "-m", "commit extra_reviewable_paths and special file")
+
+            env, _ = self._make_fake_claude_env(tmp / "env")
+            ro_env = {**env, "FAIL_IF_INVOKED": "1"}
+
+            # 1) Stale caller config omitting committed extra_reviewable_paths cannot mark scope exempt.
+            stale_cfg = GuardConfig()
+            preflight = evaluate_snapshot_preflight(repo, config=stale_cfg)
+            self.assertIn("docs/special.txt", preflight.scope.reviewable_files)
+            self.assertEqual(preflight.config.review.get("extra_reviewable_paths"), ["docs/special.txt"])
+
+            plan_stale = plan_architecture_review(repo, config=stale_cfg, env=ro_env)
+            self.assertEqual(plan_stale.mode, "full")
+            self.assertEqual(plan_stale.reviewable_file_count, 2)  # .guard/config.json + docs/special.txt
+
+            run_stale = run_architecture_review(
+                repo,
+                config=stale_cfg,
+                reviewer_fn=lambda _: {"verdict": "GO", "summary": "Reviewed", "blocking_findings": []},
+            )
+            self.assertEqual((run_stale.mode, run_stale.verdict), ("full", "GO"))
+
+            # 2) Uncommitted working-tree main_branch=HEAD loaded via load_config(repo) cannot bypass review.
+            (repo / "services/a").mkdir(parents=True)
+            (repo / "services/a/main.py").write_text("value = 1\n", encoding="utf-8")
+            _git(repo, "add", "services/a/main.py")
+            _git(repo, "commit", "-m", "committed production change")
+
+            (repo / ".guard/config.json").write_text(
+                json.dumps({"main_branch": "HEAD"}, indent=2) + "\n", encoding="utf-8"
+            )
+            uncommitted_cfg = load_config(repo)
+            self.assertEqual(uncommitted_cfg.main_branch, "HEAD")
+
+            plan_dirty = plan_architecture_review(repo, config=uncommitted_cfg, env=ro_env)
+            self.assertEqual(plan_dirty.mode, "full")
+            self.assertGreater(plan_dirty.reviewable_file_count, 0)
+
+            run_dirty = run_architecture_review(
+                repo,
+                config=uncommitted_cfg,
+                reviewer_fn=lambda _: {"verdict": "GO", "summary": "Reviewed", "blocking_findings": []},
+            )
+            self.assertEqual((run_dirty.mode, run_dirty.verdict), ("full", "GO"))
+            self.assertNotEqual(run_dirty.merge_base, run_dirty.head_sha)
+
+            # 3) Explicit main_branch override is still respected when scope is None.
+            explicit_preflight = evaluate_snapshot_preflight(
+                repo, main_branch="HEAD", config=uncommitted_cfg
+            )
+            self.assertEqual(explicit_preflight.main_branch, "HEAD")
+            self.assertTrue(explicit_preflight.scope.is_exempt)
+
+    def test_check_push_unavailable_head_ref_preserves_structured_json_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._init_repo(Path(td))
+            for label, fn in (
+                ("direct_review_main", lambda argv: review_main(argv, _from_root_cli=True)),
+                ("root_cli_main", root_cli.main),
+            ):
+                with self.subTest(entrypoint=label):
+                    out, err = StringIO(), StringIO()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        code = fn([
+                            "check-push",
+                            "--repo-root",
+                            str(repo),
+                            "--head",
+                            "nonexistent",
+                            "--json",
+                        ])
+                    self.assertEqual(code, 3, msg=err.getvalue())
+                    payload = json.loads(out.getvalue())
+                    self.assertEqual(payload["status"], "ERROR")
+                    self.assertIn("CHECKER_UNAVAILABLE", payload["detail"])
+                    self.assertIn("nonexistent", payload["detail"])
+
+    def test_rule_transition_attributes_module_language_files_multi_tag_selectors_removals_and_bounded_causes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            (repo / "docs/standards/rules/ui-or-tool.md").write_text(
+                "---\n"
+                "id: guard.ui-or-tool\n"
+                "title: UI or Tool\n"
+                "manifest: AGENTS.md#engineering-quality-policy\n"
+                "---\n\n# UI or Tool\nApplies to frontend or tool paths.\n",
+                encoding="utf-8",
+            )
+            agents_path = repo / "AGENTS.md"
+            agents_path.write_text(
+                agents_path.read_text(encoding="utf-8").replace(
+                    "\n```\n<!-- the-guard-policy:end -->",
+                    "\n  - id: guard.ui-or-tool\n"
+                    "    severity: block\n"
+                    "    scope: [frontend, tool]\n"
+                    "    summary: Applies to frontend or tool.\n"
+                    "    details: docs/standards/rules/ui-or-tool.md\n"
+                    "    checker: review\n"
+                    "```\n<!-- the-guard-policy:end -->",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            (repo / "ios_app").mkdir(exist_ok=True)
+            (repo / "ios_app/CLAUDE.md").write_text("# iOS App\nSwift boundary.\n", encoding="utf-8")
+            (repo / "ios_app/data.py").write_text("base = 0\n", encoding="utf-8")
+            (repo / "scripts").mkdir(exist_ok=True)
+            (repo / "scripts/helper.py").write_text("base = 0\n", encoding="utf-8")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["modules"].append({
+                "path": "ios_app",
+                "layer": "service",
+                "role": "iOS application",
+                "languages": ["Swift"],
+                "dependencies": [],
+                "boundary_docs": ["ios_app/CLAUDE.md"],
+            })
+            cfg.setdefault("review", {})["rule_scope_globs"] = {"tool": ["**/old_tools/**"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add Swift ios_app module and multi-tag rule")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            ro_env = {**env, "FAIL_IF_INVOKED": "1"}
+
+            # Warm baseline on services/a/main.py only (guard.ui-or-tool not applicable).
+            warm = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((warm.verdict, warm.mode), ("GO", "full"))
+            base_topic_head = _git(repo, "rev-parse", "HEAD")
+            base_main_head = _git(repo, "rev-parse", "main")
+
+            # 1) Newly touched ios_app/data.py in unchanged Swift module -> attributes ios_app/data.py, NOT .guard/config.json.
+            (repo / "ios_app/data.py").write_text("base = 1\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "touch ios_app/data.py in unchanged Swift module")
+            swift_add_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((swift_add_plan.mode, swift_add_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(swift_add_plan.contract_change_causes, ("ios_app/data.py",))
+            self.assertEqual(swift_add_plan.contract_change_details, ("applicable_rules_changed:guard.ui-or-tool",))
+
+            # 2) Reverting ios_app/data.py removes guard.ui-or-tool -> attributes ios_app/data.py in both invalidation consumers.
+            swift_reviewed = run_architecture_review(repo, env=env)
+            self.assertEqual((swift_reviewed.verdict, swift_reviewed.mode), ("GO", "full"))
+            prior_swift_session = load_review_session(repo)
+            assert prior_swift_session is not None
+            (repo / "ios_app/data.py").write_text("base = 0\n", encoding="utf-8")
+            (repo / "services/a/main.py").write_text("value = 99\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "revert ios_app/data.py and update services/a/main.py")
+            swift_remove_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((swift_remove_plan.mode, swift_remove_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(swift_remove_plan.contract_change_causes, ("ios_app/data.py",))
+            self.assertEqual(swift_remove_plan.contract_change_details, ("applicable_rules_changed:guard.ui-or-tool",))
+
+            # Verify engine's second invalidation consumer also attributes rule removals symmetrically.
+            reverted_scope = collect_review_scope(repo)
+            reverted_cfg = load_config(repo, revision=reverted_scope.head_sha)
+            reverted_pol = load_policy(repo, revision=reverted_scope.head_sha, config=reverted_cfg)
+            engine_removal_inv = _evaluate_session_contract_invalidation(
+                repo,
+                reverted_scope,
+                reverted_cfg,
+                reverted_pol,
+                prior_swift_session,
+                session_contract_digest=prior_swift_session.session_contract_digest,
+                receipt_contract_changed=True,
+            )
+            self.assertEqual(engine_removal_inv.causes, ("ios_app/data.py",))
+            self.assertIn("applicable_rules_changed:guard.ui-or-tool", engine_removal_inv.details)
+
+            # 3) Multi-tag rule: non-matching edit to rule_scope_globs["tool"] on upstream MUST NOT suppress services/a/view.tsx.
+            _git(repo, "reset", "--hard", base_topic_head)
+            run_architecture_review(repo, env=env, force=True)
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"]["tool"] = ["**/new_tools/**"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "upstream non-matching tool selector edit")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "services/a/view.tsx").write_text("export const View = () => <div />;\n", encoding="utf-8")
+            _git(repo, "add", "services/a/view.tsx")
+            _git(repo, "commit", "-m", "add real frontend file alongside non-matching tool selector change")
+            non_matching_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((non_matching_plan.mode, non_matching_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(non_matching_plan.contract_change_causes, ("services/a/view.tsx",))
+            self.assertEqual(
+                non_matching_plan.contract_change_details,
+                ("applicable_rules_changed:guard.ui-or-tool",),
+            )
+
+            # 4) Effective selector edit expanding rule_scope_globs["tool"] to cover existing branch file scripts/helper.py.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", base_main_head)
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", base_topic_head)
+            (repo / "scripts/helper.py").write_text("base = 2\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "touch scripts/helper.py before selector expansion")
+            run_architecture_review(repo, env=env, force=True)
+            _git(repo, "switch", "main")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"]["rule_scope_globs"]["tool"] = ["**/old_tools/**", "scripts/**"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "expand tool selector to cover scripts/**")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            effective_sel_plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual((effective_sel_plan.mode, effective_sel_plan.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(effective_sel_plan.contract_change_causes, (".guard/config.json",))
+            self.assertEqual(
+                effective_sel_plan.contract_change_details,
+                ("review_selector:rule_scope_globs", "applicable_rules_changed:guard.ui-or-tool"),
+            )
+
+            # 5) Single-source parity & O(N) bounded 5-cause cap preserving all semantic details on large file sets.
+            multi_rule = Rule(
+                "guard.ui-or-tool",
+                "block",
+                ("frontend", "tool"),
+                "Applies to frontend or tool.",
+                "docs/standards/rules/ui-or-tool.md",
+                "review",
+                "body",
+            )
+            test_policy = Policy("the-guard-policy/v1", (multi_rule,))
+            prior_cfg = GuardConfig(review={"rule_scope_globs": {"tool": ["tools/**"]}})
+            curr_cfg = GuardConfig(review={"rule_scope_globs": {"tool": ["tools/**", "scripts/**"]}})
+            many_tsx = tuple(f"web/comp_{i:04d}.tsx" for i in range(2000))
+            prior_large_scope = ReviewScope(
+                base_ref="main",
+                merge_base="a" * 40,
+                head_sha="b" * 40,
+                changed_files=("scripts/helper.py",),
+                reviewable_files=("scripts/helper.py",),
+                submodule_changes=(),
+                patch_digest="p1",
+            )
+            curr_large_scope = ReviewScope(
+                base_ref="main",
+                merge_base="a" * 40,
+                head_sha="c" * 40,
+                changed_files=("scripts/helper.py", *many_tsx),
+                reviewable_files=("scripts/helper.py", *many_tsx),
+                submodule_changes=(),
+                patch_digest="p2",
+            )
+            fast_rules = session.applicable_policy_rules(test_policy, curr_large_scope, curr_cfg, set())
+            ev_rules = session.applicable_policy_rule_evidence(test_policy, curr_large_scope, curr_cfg, set())
+            self.assertEqual(tuple(r.id for r in fast_rules), tuple(r.id for r, _ in ev_rules))
+            trans_causes, trans_details = session.diagnose_applicable_rule_transition(
+                multi_rule,
+                ev_rules[0][1],
+                prior_config=prior_cfg,
+                curr_config=curr_cfg,
+                prior_scope=prior_large_scope,
+                curr_scope=curr_large_scope,
+                prior_touched=set(),
+                curr_touched=set(),
+                added=True,
+                manifest_changed=False,
+            )
+            self.assertEqual(trans_causes, many_tsx[:5])
+            self.assertEqual(
+                trans_details,
+                ("review_selector:rule_scope_globs", "applicable_rules_changed:guard.ui-or-tool"),
             )
