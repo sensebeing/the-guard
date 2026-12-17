@@ -6,11 +6,11 @@ import os
 import difflib
 import posixpath
 import subprocess
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryFile
-from typing import Literal
+from typing import IO, Literal
 
 GIT_TIMEOUT_SECONDS = 30
 GIT_REPO_ENV_VARS = (
@@ -140,15 +140,41 @@ def git(cwd: Path, command: list[str]) -> subprocess.CompletedProcess[str] | Non
         return None
 
 
+_MAX_CAPTURED_STDERR_BYTES = 65_536
+
+
+def _drain_stream_bounded(
+    stream: IO[bytes], limit: int = _MAX_CAPTURED_STDERR_BYTES
+) -> list[bytes]:
+    chunks: list[bytes] = []
+    captured = 0
+    while True:
+        chunk = stream.read(8192)
+        if not chunk:
+            break
+        if captured < limit:
+            remaining = limit - captured
+            chunks.append(chunk[:remaining])
+            captured += min(len(chunk), remaining)
+    return chunks
+
+
 def stream_patch_id(repo_root: Path, diff_args: Sequence[str], *, check: bool = True) -> str:
-    """Compute a stable patch ID without buffering the binary diff in Python."""
+    """Compute a stable patch ID without buffering the binary diff or opening temp files."""
     diff_command = [*_SNAPSHOT_GIT, "diff", *diff_args]
     patch_command = [*_SNAPSHOT_GIT, "patch-id", "--stable"]
     env = clean_git_env()
-    # A file drains the producer's stderr even while the consumer is reading the patch.
-    with TemporaryFile() as diff_errors, subprocess.Popen(
-        diff_command, cwd=repo_root, env=env, stdout=subprocess.PIPE, stderr=diff_errors,
+    stderr_chunks: list[bytes] = []
+    with subprocess.Popen(
+        diff_command, cwd=repo_root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as diff:
+        assert diff.stdout is not None and diff.stderr is not None
+
+        def _drain() -> None:
+            stderr_chunks.extend(_drain_stream_bounded(diff.stderr))
+
+        drainer = threading.Thread(target=_drain, daemon=True)
+        drainer.start()
         try:
             with subprocess.Popen(
                 patch_command, cwd=repo_root, env=env, stdin=diff.stdout,
@@ -161,25 +187,52 @@ def stream_patch_id(repo_root: Path, diff_args: Sequence[str], *, check: bool = 
             diff.stdout.close()
             if diff.poll() is None:
                 diff.kill()
+                diff.wait()
+            drainer.join()
+            diff.stderr.close()
         if check and patch.returncode:
             raise subprocess.CalledProcessError(patch.returncode, patch_command, output, patch_errors)
         if check and diff_status:
-            diff_errors.seek(0)
-            raise subprocess.CalledProcessError(diff_status, diff_command, stderr=diff_errors.read())
+            raise subprocess.CalledProcessError(
+                diff_status, diff_command, stderr=b"".join(stderr_chunks)
+            )
         if not diff_status and not patch.returncode and output.strip():
             return output.decode("ascii").split()[0]
     return "0" * 40
 
 
 def diff_has_content(repo_root: Path, diff_args: Sequence[str]) -> bool:
-    """Distinguish an empty diff from non-patch output a patch-ID parser ignored."""
-    with TemporaryFile() as output:
-        subprocess.run(
-            [*_SNAPSHOT_GIT, "diff", *diff_args], cwd=repo_root, env=clean_git_env(),
-            stdout=output, stderr=subprocess.PIPE, check=True,
-        )
-        output.seek(0)
-        return any(chunk.strip() for chunk in iter(lambda: output.read(65_536), b""))
+    """Distinguish an empty diff from non-patch output without opening temp files."""
+    command = [*_SNAPSHOT_GIT, "diff", *diff_args]
+    stderr_chunks: list[bytes] = []
+    has_content = False
+    with subprocess.Popen(
+        command, cwd=repo_root, env=clean_git_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as proc:
+        assert proc.stdout is not None and proc.stderr is not None
+
+        def _drain() -> None:
+            stderr_chunks.extend(_drain_stream_bounded(proc.stderr))
+
+        drainer = threading.Thread(target=_drain, daemon=True)
+        drainer.start()
+        try:
+            for chunk in iter(lambda: proc.stdout.read(65_536), b""):
+                if not has_content and chunk.strip():
+                    has_content = True
+            status = proc.wait()
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            drainer.join()
+            proc.stderr.close()
+        if status:
+            raise subprocess.CalledProcessError(
+                status, command, stderr=b"".join(stderr_chunks)
+            )
+    return has_content
 
 
 def _list_tree_entries(

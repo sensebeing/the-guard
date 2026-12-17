@@ -6,7 +6,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,12 +16,13 @@ from typing import Any
 from ..config import GuardConfig, load_config
 from ..git_helpers import clean_git_env
 from ..policy import Policy, load_policy
+from ..topology import check_contract_drift, run_topology_guard
 from .contract import ReviewOutput, ReviewScope, validate_review_output
 from .documents import (
     effective_task_blueprint_paths,
     merge_task_blueprint_anchors,
     resolve_scope_modules,
-    resolved_document_paths,
+    resolved_document_aliases,
 )
 from .prompt import (
     _PriorModuleContextUnavailable,
@@ -68,7 +69,7 @@ from .session import (
     ReviewRunLogger,
     ReviewSessionState,
     SessionContractInvalidation,
-    applicable_policy_rules,
+    applicable_policy_rule_triggers,
     compute_session_contract_digest,
     diagnose_session_root_contract_invalidation,
     evaluate_session_config_invalidation,
@@ -93,6 +94,7 @@ class ReviewPlan:
     patch_digest: str
     reviewable_file_count: int
     incremental_file_count: int
+    static_findings: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -293,29 +295,47 @@ def _evaluate_session_contract_invalidation(
 
     same_merge_base = prior_merge_base == scope.merge_base
     curr_applicable = {
-        rule.id: rule
-        for rule in applicable_policy_rules(
+        rule.id: (rule, triggers)
+        for rule, triggers in applicable_policy_rule_triggers(
             policy, scope, config, touched,
             repo_root=repo_root, revision=scope.head_sha,
         )
     }
     prior_applicable = {
-        rule.id: rule
-        for rule in applicable_policy_rules(
+        rule.id: (rule, triggers)
+        for rule, triggers in applicable_policy_rule_triggers(
             prior_policy, prior_scope, prior_config, prior_touched,
             repo_root=repo_root, revision=prior_head,
         )
     }
     changed_branch_files = set(scope.changed_files)
-    for rule_id, curr_rule in curr_applicable.items():
-        prior_rule = prior_applicable.get(rule_id)
-        if prior_rule is None:
-            _add_cause(curr_rule.details or config.manifest_file)
+    newly_reviewable = set(scope.reviewable_files) - set(prior_scope.reviewable_files)
+    changed_detail_rules: list[tuple[str, Any]] = []
+    for rule_id, (curr_rule, curr_triggers) in curr_applicable.items():
+        prior_entry = prior_applicable.get(rule_id)
+        if prior_entry is None:
+            preferred = tuple(p for p in curr_triggers if p in newly_reviewable)
+            for path in (preferred or curr_triggers or (config.manifest_file,)):
+                _add_cause(path)
             _add_detail(f"applicable_rules_changed:{rule_id}")
             continue
+        prior_rule, _ = prior_entry
         if prior_rule.detail_body != curr_rule.detail_body:
+            changed_detail_rules.append((rule_id, curr_rule))
+
+    if changed_detail_rules:
+        detail_aliases = (
+            {}
+            if same_merge_base
+            else resolved_document_aliases(
+                repo_root,
+                scope.head_sha,
+                {rule.details for _, rule in changed_detail_rules if rule.details},
+            )
+        )
+        for rule_id, curr_rule in changed_detail_rules:
             if same_merge_base or (
-                resolved_document_paths(repo_root, scope.head_sha, {curr_rule.details})
+                detail_aliases.get(curr_rule.details, {curr_rule.details})
                 & changed_branch_files
             ):
                 _add_cause(curr_rule.details)
@@ -568,16 +588,20 @@ def _prepare_review_execution(
         candidates, config_payload = resolve_provider_order(
             repo_root,
             explicit_provider=explicit_provider,
-            reprobe=False if read_only_providers else reprobe,
+            reprobe=reprobe,
             env=env,
             read_only=read_only_providers,
         )
+        if not candidates:
+            raise RuntimeError(
+                "No available architecture review CLI; check provider installation and credentials."
+            )
         if not forced_provider and prior_session and prior_session.session_id and inc_prompt is not None:
             candidates = sorted(
                 candidates, key=lambda candidate: candidate[0] != prior_session.provider
             )
 
-    primary_provider = candidates[0][0] if candidates else forced_provider
+    primary_provider = candidates[0][0] if candidates else ""
     provider_plan = _provider_review_plan(
         force=force,
         stored_session=stored_session,
@@ -637,22 +661,81 @@ def plan_architecture_review(
     scope: ReviewScope | None = None,
     config: GuardConfig | None = None,
     policy: Policy | None = None,
-    main_branch: str = "main",
+    main_branch: str | None = None,
     explicit_provider: str | None = None,
+    reprobe: bool = False,
     force: bool = False,
     reviewer_note: str = "",
     env: dict[str, str] | None = None,
+    static_findings: Sequence[Any] | None = None,
 ) -> ReviewPlan:
-    """Compute the read-only execution plan for the next architecture review."""
+    """Compute the snapshot-bound, read-only execution plan for the next architecture review."""
     eff_env = clean_git_env(os.environ if env is None else env)
+    if scope is None:
+        head_config = config if config is not None else load_config(repo_root, revision="HEAD")
+        eff_main_branch = main_branch or head_config.main_branch
+        scope = collect_review_scope(
+            repo_root, main_branch=eff_main_branch, config=head_config
+        )
+        contract_config = head_config
+    else:
+        contract_config = (
+            config
+            if config is not None
+            else load_config(repo_root, revision=scope.head_sha)
+        )
+        eff_main_branch = main_branch or contract_config.main_branch
+
+    eff_policy = (
+        policy
+        if policy is not None
+        else load_policy(repo_root, revision=scope.head_sha, config=contract_config)
+    )
+    findings = (
+        tuple(static_findings)
+        if static_findings is not None
+        else tuple([
+            *run_topology_guard(
+                repo_root,
+                list(scope.changed_files),
+                base=scope.merge_base,
+                config=contract_config,
+                revision=scope.head_sha,
+            ),
+            *check_contract_drift(
+                repo_root,
+                list(scope.changed_files),
+                base=scope.merge_base,
+                config=contract_config,
+                revision=scope.head_sha,
+            ),
+        ])
+    )
+    if findings:
+        return ReviewPlan(
+            mode="static",
+            full_review_reason="",
+            contract_change_causes=(),
+            contract_change_details=(),
+            will_fallback_from_prior_session=False,
+            provider="static",
+            prior_provider="",
+            prior_head_sha="",
+            head_sha=scope.head_sha,
+            merge_base=scope.merge_base,
+            patch_digest=scope.patch_digest,
+            reviewable_file_count=len(scope.reviewable_files),
+            incremental_file_count=0,
+            static_findings=findings,
+        )
     prepared = _prepare_review_execution(
         repo_root,
         scope=scope,
-        config=config,
-        policy=policy,
-        main_branch=main_branch,
+        config=contract_config,
+        policy=eff_policy,
+        main_branch=eff_main_branch,
         explicit_provider=explicit_provider,
-        reprobe=False,
+        reprobe=reprobe,
         force=force,
         reviewer_note=reviewer_note,
         env=eff_env,

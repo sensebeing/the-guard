@@ -200,7 +200,7 @@
           "src/the_guard/topology"
         ],
         "layer": "domain",
-        "role": "Snapshot-bound architecture review, evidence and provider execution"
+        "role": "Snapshot-bound architecture review, read-only planning, evidence and provider execution"
       },
       {
         "path": "src/the_guard/topology",

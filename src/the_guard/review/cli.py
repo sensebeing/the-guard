@@ -195,7 +195,11 @@ def main(argv: list[str] | None = None, *, _from_root_cli: bool = False) -> int:
     args = _build_parser().parse_args(_normalize_argv(values))
     root = Path(args.repo_root).resolve()
     if not _from_root_cli:
-        delegated = maybe_delegate_to_checkout(["review", *values], active_repo_root=root)
+        delegated = maybe_delegate_to_checkout(
+            ["review", *values],
+            active_repo_root=root,
+            trigger_auto_update=should_update_after_review(values, 0),
+        )
         if delegated is not None:
             return delegated
     exit_code = None
@@ -216,7 +220,10 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
             )
             return 2
         head_ref = args.head if args.command == "check-push" else "HEAD"
-        config = load_config(root, revision=head_ref if args.command == "check-push" else None)
+        if args.command in {"run", "check-push"}:
+            config = load_config(root, revision=head_ref)
+        else:
+            config = load_config(root)
         main_branch = args.main_branch or config.main_branch
         if args.command == "publish-github":
             if args.input_json == "-":
@@ -287,8 +294,10 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
                 )
             return 0
         _warn_if_explicit_base_behind_origin(root, args.main_branch)
-        scope = collect_review_scope(root, main_branch=main_branch, head_ref=head_ref)
-        snapshot_config = load_config(root, revision=scope.head_sha)
+        scope = collect_review_scope(
+            root, main_branch=main_branch, head_ref=head_ref, config=config
+        )
+        snapshot_config = config
         snapshot_policy = load_policy(
             root, revision=scope.head_sha, config=snapshot_config
         )
@@ -369,40 +378,6 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
                 print(detail, file=sys.stderr)
             return 2
         if args.plan:
-            if static_findings:
-                plan = ReviewPlan(
-                    mode="static",
-                    full_review_reason="",
-                    contract_change_causes=(),
-                    contract_change_details=(),
-                    will_fallback_from_prior_session=False,
-                    provider="static",
-                    prior_provider="",
-                    prior_head_sha="",
-                    head_sha=scope.head_sha,
-                    merge_base=scope.merge_base,
-                    patch_digest=scope.patch_digest,
-                    reviewable_file_count=len(scope.reviewable_files),
-                    incremental_file_count=0,
-                )
-                if args.json:
-                    print(
-                        json.dumps(
-                            {
-                                **asdict(plan),
-                                "static_findings": [asdict(f) for f in static_findings],
-                            },
-                            indent=2,
-                        )
-                    )
-                else:
-                    for finding in static_findings:
-                        print(
-                            f"{finding.path}:{finding.line}: {finding.rule_id}: {finding.message}",
-                            file=sys.stderr,
-                        )
-                    print(_format_review_plan(plan), file=sys.stderr)
-                return 2
             plan = plan_architecture_review(
                 root,
                 scope=scope,
@@ -410,14 +385,26 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
                 policy=snapshot_policy,
                 main_branch=main_branch,
                 explicit_provider=args.provider,
+                reprobe=args.reprobe,
                 force=args.force,
                 reviewer_note=args.note,
+                static_findings=static_findings,
             )
             if args.json:
-                print(json.dumps(asdict(plan), indent=2))
+                payload = asdict(plan)
+                if not plan.static_findings:
+                    payload.pop("static_findings", None)
+                print(json.dumps(payload, indent=2))
+            elif plan.mode == "static":
+                for finding in plan.static_findings:
+                    print(
+                        f"{finding.path}:{finding.line}: {finding.rule_id}: {finding.message}",
+                        file=sys.stderr,
+                    )
+                print(_format_review_plan(plan), file=sys.stderr)
             else:
                 print(_format_review_plan(plan))
-            return 0
+            return 2 if plan.mode == "static" else 0
         if static_findings:
             result = ReviewResult(
                 verdict="NO-GO",

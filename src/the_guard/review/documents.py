@@ -326,19 +326,30 @@ def resolved_contract_paths(
     return resolved_document_paths(root, revision, paths)
 
 
-def resolved_document_paths(root: Path, revision: str, paths: Iterable[str]) -> set[str]:
+def resolved_document_aliases(
+    root: Path, revision: str, paths: Iterable[str]
+) -> dict[str, set[str]]:
+    """Map each candidate path to itself plus any safe snapshot symlink chain targets in one batch."""
     path_set = set(paths)
+    aliases: dict[str, set[str]] = {path: {path} for path in path_set}
     if not path_set:
-        return path_set
+        return aliases
     entries = _tree_entries(root, path_set, revision)
     symlink_paths = [path for path, (mode, _) in entries.items() if mode == "120000"]
     if symlink_paths:
         chains = resolve_revision_symlinks(
             root, symlink_paths, revision=revision, tree_entries=entries
         )
-        for chain in chains.values():
-            path_set.update(chain)
-    return path_set
+        for path, chain in chains.items():
+            aliases.setdefault(path, {path}).update(chain)
+    return aliases
+
+
+def resolved_document_paths(root: Path, revision: str, paths: Iterable[str]) -> set[str]:
+    resolved: set[str] = set()
+    for alias_set in resolved_document_aliases(root, revision, paths).values():
+        resolved.update(alias_set)
+    return resolved
 
 
 def changed_document_paths(

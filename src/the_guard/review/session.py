@@ -330,7 +330,7 @@ def _glob_matches_path(path: str, pattern: str) -> bool:
     return _match(0, 0)
 
 
-def applicable_policy_rules(
+def applicable_policy_rule_triggers(
     policy: Policy,
     scope: ReviewScope | None,
     config: GuardConfig,
@@ -338,10 +338,13 @@ def applicable_policy_rules(
     *,
     repo_root: Path | None = None,
     revision: str | None = None,
-) -> tuple[Rule, ...]:
-    """Filter manifest policy rules to those applicable to the reviewed scope (fail-closed)."""
-    if scope is None or scope.submodule_changes:
-        return policy.rules
+) -> tuple[tuple[Rule, tuple[str, ...]], ...]:
+    """Return applicable manifest rules paired with the exact scope paths triggering each rule."""
+    if scope is None:
+        return tuple((rule, ()) for rule in policy.rules)
+    if scope.submodule_changes:
+        sub_paths = tuple(sub.path for sub in scope.submodule_changes)
+        return tuple((rule, sub_paths) for rule in policy.rules)
     changed = set(scope.changed_files)
     root_paths = root_contract_document_paths(config)
     eff_rev = revision or scope.head_sha
@@ -403,61 +406,109 @@ def applicable_policy_rules(
 
         changed_aliases = changed
 
-    if any(_doc_aliases(path) & changed_aliases for path in root_paths):
-        return policy.rules
+    changed_root_docs = tuple(
+        sorted(path for path in root_paths if _doc_aliases(path) & changed_aliases)
+    )
+    if changed_root_docs:
+        return tuple((rule, changed_root_docs) for rule in policy.rules)
 
     rule_scope_globs = config.review.get("rule_scope_globs", {})
     touched_set = set(touched)
     reviewable = scope.reviewable_files
     candidate_paths = (*reviewable, *sorted(touched_set))
     declared_modules = {m["path"]: m for m in config.topology.get("modules", ())}
-    has_frontend_language = any(
-        lang.strip().lower() in _FRONTEND_LANGUAGES
-        for module_path in touched_set
-        for lang in declared_modules.get(module_path, {}).get("languages", ())
-        if isinstance(lang, str)
+    frontend_paths = tuple(
+        dict.fromkeys([
+            *(
+                path
+                for path in reviewable
+                if PurePosixPath(path).suffix.lower() in _FRONTEND_EXTENSIONS
+                or any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(path).parts)
+            ),
+            *(
+                module_path
+                for module_path in sorted(touched_set)
+                if any(
+                    lang.strip().lower() in _FRONTEND_LANGUAGES
+                    for lang in declared_modules.get(module_path, {}).get("languages", ())
+                    if isinstance(lang, str)
+                )
+                or any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(module_path).parts)
+            ),
+        ])
     )
-    has_frontend_path = has_frontend_language or any(
-        PurePosixPath(path).suffix.lower() in _FRONTEND_EXTENSIONS
-        or any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(path).parts)
+    skill_paths = tuple(
+        path
         for path in reviewable
-    ) or any(
-        any(part.lower() in _FRONTEND_PATH_PARTS for part in PurePosixPath(path).parts)
-        for path in touched_set
-    )
-    has_skill_path = any(
-        any(marker in f"/{path}" for marker in PROMPT_SKILL_PATH_MARKERS)
+        if any(marker in f"/{path}" for marker in PROMPT_SKILL_PATH_MARKERS)
         or path.startswith(_SKILL_PREFIXES)
         or PurePosixPath(path).name == "SKILL.md"
-        for path in reviewable
     )
+    default_paths = tuple(reviewable) or tuple(sorted(touched_set))
 
-    tag_cache: dict[str, bool] = {}
+    tag_cache: dict[str, tuple[str, ...] | None] = {}
 
-    def _tag_matches(tag: str) -> bool:
+    def _tag_evidence(tag: str) -> tuple[str, ...] | None:
         if tag in tag_cache:
             return tag_cache[tag]
         if tag in rule_scope_globs:
             globs = rule_scope_globs[tag]
-            matched = any(
-                _glob_matches_path(path, pattern)
-                for path in candidate_paths
-                for pattern in globs
+            matched = tuple(
+                dict.fromkeys(
+                    path
+                    for path in candidate_paths
+                    if any(_glob_matches_path(path, pattern) for pattern in globs)
+                )
             )
+            evidence: tuple[str, ...] | None = matched if matched else None
         elif tag == "frontend":
-            matched = has_frontend_path
+            evidence = frontend_paths if frontend_paths else None
         elif tag == "skill":
-            matched = has_skill_path
+            evidence = skill_paths if skill_paths else None
         else:
-            matched = True
-        tag_cache[tag] = matched
-        return matched
+            evidence = default_paths
+        tag_cache[tag] = evidence
+        return evidence
 
+    selected: list[tuple[Rule, tuple[str, ...]]] = []
+    for rule in policy.rules:
+        evidence_paths: list[str] = []
+        rule_doc_changed = bool(_doc_aliases(rule.details) & changed_aliases)
+        if rule_doc_changed and rule.details:
+            evidence_paths.append(rule.details)
+        tag_matched = False
+        for tag in rule.scope:
+            tag_paths = _tag_evidence(tag)
+            if tag_paths is not None:
+                tag_matched = True
+                for path in tag_paths:
+                    if path not in evidence_paths:
+                        evidence_paths.append(path)
+        if rule_doc_changed or tag_matched:
+            selected.append((rule, tuple(evidence_paths)))
+    return tuple(selected)
+
+
+def applicable_policy_rules(
+    policy: Policy,
+    scope: ReviewScope | None,
+    config: GuardConfig,
+    touched: Collection[str],
+    *,
+    repo_root: Path | None = None,
+    revision: str | None = None,
+) -> tuple[Rule, ...]:
+    """Filter manifest policy rules to those applicable to the reviewed scope (fail-closed)."""
     return tuple(
         rule
-        for rule in policy.rules
-        if (_doc_aliases(rule.details) & changed_aliases)
-        or any(_tag_matches(tag) for tag in rule.scope)
+        for rule, _ in applicable_policy_rule_triggers(
+            policy,
+            scope,
+            config,
+            touched,
+            repo_root=repo_root,
+            revision=revision,
+        )
     )
 
 
@@ -548,20 +599,22 @@ def diagnose_session_root_contract_invalidation(
             _add_cause(path)
             _add_detail(f"root_doc:{path}")
 
-    prior_rules = applicable_policy_rules(
+    prior_rule_entries = applicable_policy_rule_triggers(
         prior_policy, prior_scope, prior_config, prior_touched,
         repo_root=repo_root, revision=prior_scope.head_sha,
     )
-    curr_rules = applicable_policy_rules(
+    curr_rule_entries = applicable_policy_rule_triggers(
         policy, scope, config, touched,
         repo_root=repo_root, revision=scope.head_sha,
     )
+    prior_rules = tuple(rule for rule, _ in prior_rule_entries)
+    curr_rules = tuple(rule for rule, _ in curr_rule_entries)
     if prior_policy.schema != policy.schema:
         _add_cause(config.manifest_file)
         _add_detail("applicable_rules_changed:manifest_schema")
 
-    prior_by_id = {rule.id: rule for rule in prior_rules}
-    curr_by_id = {rule.id: rule for rule in curr_rules}
+    prior_by_id = {rule.id: (rule, triggers) for rule, triggers in prior_rule_entries}
+    curr_by_id = {rule.id: (rule, triggers) for rule, triggers in curr_rule_entries}
     rule_scope_globs_changed = (
         prior_config.review.get("rule_scope_globs")
         != config.review.get("rule_scope_globs")
@@ -571,16 +624,26 @@ def diagnose_session_root_contract_invalidation(
         _add_detail("review_selector:rule_scope_globs")
 
     manifest_changed = config.manifest_file in causes
+    newly_reviewable = set(scope.reviewable_files) - set(prior_scope.reviewable_files)
+    removed_reviewable = set(prior_scope.reviewable_files) - set(scope.reviewable_files)
     for rule_id in sorted(prior_by_id.keys() | curr_by_id.keys()):
-        prior_rule = prior_by_id.get(rule_id)
-        curr_rule = curr_by_id.get(rule_id)
-        if prior_rule is None or curr_rule is None:
+        prior_entry = prior_by_id.get(rule_id)
+        curr_entry = curr_by_id.get(rule_id)
+        if prior_entry is None or curr_entry is None:
             _add_detail(f"applicable_rules_changed:{rule_id}")
             if not manifest_changed and not rule_scope_globs_changed:
-                rule_obj = curr_rule if curr_rule is not None else prior_rule
-                assert rule_obj is not None
-                _add_cause(rule_obj.details or config.manifest_file)
-        elif _rule_structural_payload(prior_rule) != _rule_structural_payload(curr_rule):
+                if curr_entry is not None:
+                    _, triggers = curr_entry
+                    preferred = tuple(p for p in triggers if p in newly_reviewable)
+                    for path in (preferred or triggers):
+                        _add_cause(path)
+                else:
+                    assert prior_entry is not None
+                    _, triggers = prior_entry
+                    preferred = tuple(p for p in triggers if p in removed_reviewable)
+                    for path in (preferred or triggers):
+                        _add_cause(path)
+        elif _rule_structural_payload(prior_entry[0]) != _rule_structural_payload(curr_entry[0]):
             _add_detail(f"applicable_rules_changed:{rule_id}")
             _add_cause(config.manifest_file)
 

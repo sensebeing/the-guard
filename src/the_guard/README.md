@@ -22,8 +22,8 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
 - `finding` defines the static diagnostic contract. `git_helpers` owns Git subprocess repository
   isolation, batched tree and blob reads (`BaseFileReader` + `tree_entries_map`), batched snapshot
   symlink resolution (`resolve_revision_symlinks`, resolving `120000` link targets without reading
-  regular-file bodies), batched safe snapshot reads (`read_repository_files_batch`), stable
-  patch-ID streaming, local-vs-origin branch staleness checks (`local_branch_behind_origin`),
+  regular-file bodies), batched safe snapshot reads (`read_repository_files_batch`), disk-free stable
+  patch-ID streaming (draining producer stderr in bounded memory without temp files), local-vs-origin branch staleness checks (`local_branch_behind_origin`),
   lossless NUL-delimited `.gitignore`-aware worktree file listing (`list_worktree_files`, failing
   closed on Git listing errors inside confirmed worktrees) and byte-exact subprocess reads
   (`git_stdout_bytes`), and
@@ -60,11 +60,15 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   `session` owns scoped contract hashes, rule scope projection, session contract invalidation
   diagnostics (`SessionContractInvalidation`, `diagnose_session_root_contract_invalidation`,
   `evaluate_session_config_invalidation`), and local evidence persistence.
-  `provider` owns CLI discovery, priority, read-only candidate resolution, and cooldowns. `runner`
+  `provider` owns CLI discovery, priority, read-only candidate resolution (inspecting config,
+  binaries, and credentials without launching provider subprocesses or creating config directories),
+  and cooldowns. `runner`
   owns process execution, stdin prompt delivery and provider stream decoding. `prompt` owns
-  snapshot-bound instructions, individual blueprint revision indexes, and directory inspection
-  commands for eligible bulk deletions. `engine` composes unified read-only planning
-  (`plan_architecture_review` / `ReviewPlan`) with review execution and continuation. These modules
+  snapshot-bound instructions, individual blueprint revision indexes, exact per-item budget-omission
+  attribution on `_PriorModuleContextUnavailable`, and directory inspection
+  commands for eligible bulk deletions. `engine` composes snapshot-bound read-only planning
+  (`plan_architecture_review` / `ReviewPlan`, evaluating deterministic topology and contract-drift
+  checks before exemption, receipt reuse, or provider selection) with review execution and continuation. These modules
   do not implement product policy semantics.
 - `init`, `distill`, `hooks` and CLI modules compose those APIs for user workflows. The managed
   `pre-push` hook resolves the push worktree before clearing repository selectors such as
@@ -155,9 +159,11 @@ objective cause in bounded run metadata as `full_review_reason`: `force`, `no_pr
 `prompt_context:<message>`) in `contract_change_details` (omitted when empty), without blaming
 unrelated touched blueprints or module boundary docs; `repository.contract_change_causes` remains
 the receipt-level diagnostic helper. `guard review --plan [--json]` (and `plan_architecture_review`)
-runs the same decision pipeline read-only—checking static gates, exemptions, receipt reuse, session
-invalidation, branch deltas, incremental prompt construction, and read-only provider selection with
-zero LLM calls or disk writes—and rejects `--github-pr`. Run metadata and `index.jsonl` record `prompt_bytes`
+runs the same decision pipeline read-only—checking committed-snapshot static gates, exemptions,
+receipt reuse, session invalidation, branch deltas, incremental prompt construction, and read-only
+provider selection (including in-memory `--reprobe` simulation and matching unavailable-provider
+errors) with zero LLM calls, zero provider binary launches, zero temp-file writes, and zero
+local or delegated auto-update triggers—and rejects `--github-pr`. Run metadata and `index.jsonl` record `prompt_bytes`
 and the selected `model` and `effort` when set. Log retention protects the ten newest runs
 globally, including runs from deleted worktrees, and up to four runs per active worktree
 within seven days of the newest run. Other runs fill the remaining slots in the 30-run

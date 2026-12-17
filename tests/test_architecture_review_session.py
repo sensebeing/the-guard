@@ -16,8 +16,8 @@ import sys
 import tempfile
 from unittest import mock
 
-from the_guard import cli as root_cli
-from the_guard.review import ReviewPlan, plan_architecture_review
+from the_guard import auto_update, cli as root_cli
+from the_guard.review import ReviewPlan, documents as review_docs, plan_architecture_review, session
 from the_guard.review.cli import main as review_main, should_update_after_review
 from the_guard.review.engine import (
     build_review_prompt,
@@ -28,8 +28,7 @@ from the_guard.review.engine import (
     run_architecture_review,
     save_review_session,
 )
-from the_guard.review import session
-from the_guard.review.contract import ReviewOutput, ReviewScope
+from the_guard.review.contract import CONFIG_SCHEMA, ReviewOutput, ReviewScope
 from the_guard.review.documents import (
     architecture_blueprint_paths,
     architecture_document_paths,
@@ -3151,6 +3150,8 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             tsx_res = run_architecture_review(repo, env=env)
             meta = json.loads(Path(tsx_res.log_path.replace(".events.jsonl", ".meta.json")).read_text())
             self.assertEqual((tsx_res.mode, meta["full_review_reason"]), ("full", "contract_changed"))
+            self.assertEqual(meta["contract_change_causes"], ["services/a/view.tsx"])
+            self.assertEqual(meta["contract_change_details"], ["applicable_rules_changed:guard.frontend-only"])
             self.assertIn("FRONTEND_RULE_MARKER", Path(tsx_res.log_path.replace(".events.jsonl", ".prompt.md")).read_text())
 
             # 6) Branch-authored applicable rule edit & upstream AGENTS.md metadata edit both fail closed.
@@ -4970,6 +4971,10 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertEqual(static_payload["mode"], "static")
             self.assertEqual(static_payload["provider"], "static")
             self.assertTrue(static_payload["static_findings"])
+            py_static_plan = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual(py_static_plan.mode, "static")
+            self.assertEqual(py_static_plan.provider, "static")
+            self.assertTrue(py_static_plan.static_findings)
             self.assertEqual(snapshot_state(), before)
 
     def test_root_cli_review_plan_never_triggers_background_auto_update(self) -> None:
@@ -5013,3 +5018,299 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                     self.assertEqual(payload["full_review_reason"], "no_prior_session")
                     root_auto.assert_not_called()
                     review_auto.assert_not_called()
+
+            # Delegated execution via both root CLI and direct review CLI must also suppress auto-update for --plan.
+            fake_pkg = tmp / "newer-checkout" / "src" / "the_guard"
+            fake_pkg.mkdir(parents=True)
+            fake_proc = subprocess.CompletedProcess(["python"], 0)
+            for label, fn, argv in (
+                ("root_plan", root_cli.main, ["review", "--plan", "--repo-root", str(repo), "--json"]),
+                ("root_run_plan", root_cli.main, ["review", "run", "--repo-root", str(repo), "--plan"]),
+                ("direct_plan", review_main, ["--repo-root", str(repo), "--plan"]),
+                ("direct_run_plan", review_main, ["run", "--repo-root", str(repo), "--plan", "--json"]),
+            ):
+                with self.subTest(delegated=label):
+                    with (
+                        mock.patch.object(auto_update, "_newer_checkout_package", return_value=fake_pkg),
+                        mock.patch.object(auto_update.subprocess, "run", return_value=fake_proc),
+                        mock.patch.object(auto_update, "maybe_trigger_background_auto_update") as delegated_auto,
+                    ):
+                        self.assertEqual(fn(argv), 0)
+                    delegated_auto.assert_not_called()
+
+            with (
+                mock.patch.object(auto_update, "_newer_checkout_package", return_value=fake_pkg),
+                mock.patch.object(auto_update.subprocess, "run", return_value=fake_proc),
+                mock.patch.object(auto_update, "maybe_trigger_background_auto_update") as delegated_auto,
+            ):
+                self.assertEqual(root_cli.main(["review", "run", "--repo-root", str(repo)]), 0)
+            delegated_auto.assert_called_once()
+
+    def test_plan_readonly_contracts_dirty_config_no_binary_exec_no_tempfiles_reprobe_and_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo, _ = self._init_repo(tmp)
+            (repo / "services/a").mkdir(parents=True)
+            (repo / "services/a/main.py").write_text("value = 1\n", encoding="utf-8")
+            _git(repo, "add", "services/a/main.py")
+            _git(repo, "commit", "-m", "committed production change")
+
+            # Provider binary fails loudly on ANY execution (including --version).
+            fake_home = tmp / "fresh-home"
+            (fake_home / ".claude").mkdir(parents=True)
+            fake_bin = fake_home / ".local/bin"
+            invoked_marker = tmp / "provider_was_executed"
+            _write_exec(
+                fake_bin / "claude",
+                "#!/usr/bin/env python3\n"
+                f"from pathlib import Path\n"
+                f"Path({str(invoked_marker)!r}).write_text('ran', encoding='utf-8')\n"
+                "raise SystemExit(99)\n",
+            )
+            ro_env = {
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "HOME": str(fake_home),
+                "TMPDIR": str(tmp / "nonexistent-ro-tmp"),
+            }
+
+            # 1) Dirty working-tree .guard/config.json (both invalid JSON and main_branch=HEAD) cannot alter --plan.
+            (repo / ".guard").mkdir(exist_ok=True)
+            (repo / ".guard/config.json").write_text("{invalid json", encoding="utf-8")
+            out, err = StringIO(), StringIO()
+            with (
+                mock.patch.dict(os.environ, ro_env, clear=True),
+                mock.patch("tempfile.TemporaryFile", side_effect=AssertionError("temp file created")),
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                code = review_main(["--repo-root", str(repo), "--plan", "--json"], _from_root_cli=True)
+            self.assertEqual(code, 0, msg=err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertEqual((payload["mode"], payload["provider"]), ("full", "claude"))
+            self.assertFalse(invoked_marker.exists())
+            self.assertFalse((fake_home / ".config").exists())
+
+            (repo / ".guard/config.json").write_text(json.dumps({"main_branch": "HEAD"}), encoding="utf-8")
+            out, err = StringIO(), StringIO()
+            with (
+                mock.patch.dict(os.environ, ro_env, clear=True),
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                code = review_main(["--repo-root", str(repo), "--plan", "--json"], _from_root_cli=True)
+            self.assertEqual(code, 0, msg=err.getvalue())
+            self.assertEqual(json.loads(out.getvalue())["mode"], "full")
+            (repo / ".guard/config.json").unlink()
+            (repo / ".guard").rmdir()
+
+            # 2) Absent creatable ~/.config/the-guard does NOT silently read stale .git/the-guard-review-agent.json.
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".codex/auth.json").write_text("{}", encoding="utf-8")
+            _write_exec(
+                fake_bin / "codex",
+                "#!/usr/bin/env python3\n"
+                f"from pathlib import Path\n"
+                f"Path({str(invoked_marker)!r}).write_text('ran-codex', encoding='utf-8')\n"
+                "raise SystemExit(99)\n",
+            )
+            stale_repo_cfg = repo / ".git/the-guard-review-agent.json"
+            stale_repo_cfg.write_text(
+                json.dumps({
+                    "schema": CONFIG_SCHEMA,
+                    "priority_order": ["claude", "codex"],
+                    "available_providers": ["claude", "codex"],
+                    "provider_binaries": {
+                        "claude": str(fake_bin / "claude"),
+                        "codex": str(fake_bin / "codex"),
+                    },
+                }),
+                encoding="utf-8",
+            )
+            plan = plan_architecture_review(repo, env=ro_env)
+            self.assertEqual(plan.provider, "codex")  # default priority order codex > agy > claude
+            self.assertFalse(invoked_marker.exists())
+            self.assertFalse((fake_home / ".config").exists())
+            stale_repo_cfg.unlink()
+
+            # 3) --plan --reprobe simulates clearing active cooldown in memory without writing config.
+            cfg_file = tmp / "review-agent.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "schema": CONFIG_SCHEMA,
+                    "priority_order": ["codex", "claude"],
+                    "available_providers": ["codex", "claude"],
+                    "provider_binaries": {
+                        "codex": str(fake_bin / "codex"),
+                        "claude": str(fake_bin / "claude"),
+                    },
+                    "provider_cooldowns": {
+                        "codex": {"until": "2099-01-01T00:00:00+00:00", "reason": "quota exceeded"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            cooldown_env = {**ro_env, "THE_GUARD_REVIEW_CONFIG": str(cfg_file)}
+            before_cfg = cfg_file.read_text(encoding="utf-8")
+            self.assertEqual(plan_architecture_review(repo, env=cooldown_env).provider, "claude")
+            self.assertEqual(plan_architecture_review(repo, reprobe=True, env=cooldown_env).provider, "codex")
+            out, err = StringIO(), StringIO()
+            with (
+                mock.patch.dict(os.environ, cooldown_env, clear=True),
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                code = review_main(
+                    ["--repo-root", str(repo), "--plan", "--reprobe", "--json"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 0, msg=err.getvalue())
+            self.assertEqual(json.loads(out.getvalue())["provider"], "codex")
+            self.assertEqual(cfg_file.read_text(encoding="utf-8"), before_cfg)
+            self.assertFalse(invoked_marker.exists())
+
+            # 4) Empty provider candidates raises RuntimeError (CLI exit 3) even with --provider set.
+            empty_env = {
+                "PATH": "",
+                "HOME": str(tmp / "no-providers-home"),
+                "THE_GUARD_REVIEW_CONFIG": str(tmp / "missing-agent.json"),
+            }
+            with self.assertRaises(RuntimeError):
+                plan_architecture_review(repo, explicit_provider="codex", env=empty_env)
+            out, err = StringIO(), StringIO()
+            with (
+                mock.patch.dict(os.environ, empty_env, clear=True),
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                code = review_main(
+                    ["--repo-root", str(repo), "--plan", "--provider", "codex", "--json"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 3)
+            self.assertIn("CHECKER_UNAVAILABLE", err.getvalue())
+
+    def test_prompt_budget_overflow_attributes_exact_omitted_item_and_batches_rule_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            (repo / "docs/bp1.md").write_text("# BP1\nbase\n", encoding="utf-8")
+            (repo / "docs/bp2.md").write_text("# BP2\nbase\n", encoding="utf-8")
+            (repo / "docs/standards/rules/rule-two.md").write_text(
+                "---\n"
+                "id: guard.rule-two\n"
+                "title: Rule Two\n"
+                "manifest: AGENTS.md#engineering-quality-policy\n"
+                "---\n\n# Rule Two\nBase rule two.\n",
+                encoding="utf-8",
+            )
+            agents_path = repo / "AGENTS.md"
+            agents_path.write_text(
+                agents_path.read_text(encoding="utf-8").replace(
+                    "\n```\n<!-- the-guard-policy:end -->",
+                    "\n  - id: guard.rule-two\n"
+                    "    severity: block\n"
+                    "    scope: [backend]\n"
+                    "    summary: Second rule.\n"
+                    "    details: docs/standards/rules/rule-two.md\n"
+                    "    checker: static-plus-review\n"
+                    "```\n<!-- the-guard-policy:end -->",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["architecture_docs"] = ["docs/bp1.md", "docs/bp2.md"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add two blueprints and second rule")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            warm = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((warm.verdict, warm.mode), ("GO", "full"))
+            saved_head = _git(repo, "rev-parse", "HEAD")
+            saved_main = _git(repo, "rev-parse", "main")
+
+            # Case A: Boundary doc overflow + small blueprint + role change -> blames ONLY omitted boundary doc.
+            _git(repo, "switch", "main")
+            (repo / "services/a/CLAUDE.md").write_text(
+                "a boundary\n" + ("detailed boundary requirement line\n" * 40),
+                encoding="utf-8",
+            )
+            (repo / "docs/bp1.md").write_text("# BP1\ntiny\n", encoding="utf-8")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["modules"][0]["role"] = "slightly updated role"
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "large boundary doc plus tiny bp and role")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            with mock.patch("the_guard.review.prompt.MAX_SNAPSHOT_DOCS_TOTAL_BYTES", 900):
+                plan_a = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual((plan_a.mode, plan_a.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(plan_a.contract_change_causes, ("services/a/CLAUDE.md",))
+            self.assertIn("Module boundary context changes exceed the document budget", plan_a.contract_change_details[0])
+
+            # Case B: Two changed blueprints where bp1 fits and bp2 overflows -> blames ONLY docs/bp2.md.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", saved_main)
+            (repo / "docs/bp1.md").write_text("# BP1\nsmall\n", encoding="utf-8")
+            (repo / "docs/bp2.md").write_text("# BP2\n" + ("overflow blueprint line\n" * 40), encoding="utf-8")
+            _git(repo, "commit", "-am", "small bp1 and large bp2")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", saved_head)
+            _git(repo, "rebase", "main")
+            (repo / "services/a/main.py").write_text("value = 42\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "round 2 code delta for bp budget test")
+
+            with mock.patch("the_guard.review.prompt.MAX_SNAPSHOT_DOCS_TOTAL_BYTES", 600):
+                plan_b = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual((plan_b.mode, plan_b.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(plan_b.contract_change_causes, ("docs/bp2.md",))
+
+            # Case C: Two changed policy rules where rule 1 fits and rule 2 overflows -> blames ONLY rule-two.md.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", saved_main)
+            ssot = repo / "docs/standards/rules/single-source-of-truth.md"
+            ssot.write_text(ssot.read_text(encoding="utf-8") + "\nShort clause.\n", encoding="utf-8")
+            rule2 = repo / "docs/standards/rules/rule-two.md"
+            rule2.write_text(rule2.read_text(encoding="utf-8") + ("Long rule two clause.\n" * 40), encoding="utf-8")
+            _git(repo, "commit", "-am", "short rule1 and long rule2")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", saved_head)
+            _git(repo, "rebase", "main")
+
+            with mock.patch("the_guard.review.prompt.MAX_SNAPSHOT_DOCS_TOTAL_BYTES", 900):
+                plan_c = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual((plan_c.mode, plan_c.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(plan_c.contract_change_causes, ("docs/standards/rules/rule-two.md",))
+
+            # Case D: Rebase with two branch-edited applicable rules batches alias resolution in one call.
+            _git(repo, "switch", "main")
+            _git(repo, "reset", "--hard", saved_main)
+            (repo / "README.md").write_text("# main advanced\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "advance main")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "reset", "--hard", saved_head)
+            _git(repo, "rebase", "main")
+            ssot.write_text(ssot.read_text(encoding="utf-8") + "\nBranch edit 1.\n", encoding="utf-8")
+            rule2.write_text(rule2.read_text(encoding="utf-8") + "\nBranch edit 2.\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "branch edits both rules")
+
+            with mock.patch(
+                "the_guard.review.engine.resolved_document_aliases",
+                wraps=review_docs.resolved_document_aliases,
+            ) as spy_aliases:
+                plan_d = plan_architecture_review(repo, env={**env, "FAIL_IF_INVOKED": "1"})
+            self.assertEqual((plan_d.mode, plan_d.full_review_reason), ("full", "contract_changed"))
+            self.assertEqual(spy_aliases.call_count, 1)
+            self.assertEqual(
+                set(plan_d.contract_change_causes),
+                {"docs/standards/rules/single-source-of-truth.md", "docs/standards/rules/rule-two.md"},
+            )
