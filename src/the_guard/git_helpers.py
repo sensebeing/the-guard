@@ -816,7 +816,7 @@ def changed_files(
 
 
 def _validate_repo_rel_path(rel_path: str) -> None:
-    if Path(rel_path).is_absolute() or ".." in Path(rel_path).parts:
+    if "\x00" in rel_path or Path(rel_path).is_absolute() or ".." in Path(rel_path).parts:
         raise ValueError(f"Unsafe policy path: {rel_path}")
 
 
@@ -827,6 +827,7 @@ def resolve_revision_symlinks(
     revision: str,
     require_regular: bool = False,
     allow_missing: bool = False,
+    ignore_invalid: bool = False,
     tree_entries: dict[str, tuple[str, str]] | None = None,
     snapshot_modes: dict[str, str] | None = None,
     reader: BaseFileReader | None = None,
@@ -835,13 +836,26 @@ def resolve_revision_symlinks(
 
     Only ``120000`` symlink target blobs are read; regular file bodies are never read.
     Returns a map from each resolved input path to its traversal chain ending at the
-    terminal regular file path.
+    terminal regular file path. When ``ignore_invalid`` is True, individual invalid or
+    non-regular entries are dropped without failing the rest of the batch.
     """
     unique_paths = list(dict.fromkeys(paths))
     if not unique_paths:
         return {}
-    for path in unique_paths:
-        _validate_repo_rel_path(path)
+    if ignore_invalid:
+        valid_paths: list[str] = []
+        for path in unique_paths:
+            try:
+                _validate_repo_rel_path(path)
+            except ValueError:
+                continue
+            valid_paths.append(path)
+        unique_paths = valid_paths
+        if not unique_paths:
+            return {}
+    else:
+        for path in unique_paths:
+            _validate_repo_rel_path(path)
 
     entries = tree_entries if tree_entries is not None else {}
     missing_lookup = [path for path in unique_paths if path not in entries]
@@ -858,7 +872,7 @@ def resolve_revision_symlinks(
     for start in unique_paths:
         entry = entries.get(start)
         if entry is None or entry[0] == "040000":
-            if allow_missing:
+            if allow_missing or ignore_invalid:
                 continue
             if require_regular:
                 raise ValueError(
@@ -869,6 +883,8 @@ def resolve_revision_symlinks(
             )
         mode = entry[0]
         if require_regular and mode not in {"100644", "100755"}:
+            if ignore_invalid:
+                continue
             raise ValueError(
                 f"Expected a regular file at revision {revision}: {start}"
             )
@@ -878,6 +894,8 @@ def resolve_revision_symlinks(
         elif mode in {"100644", "100755"}:
             chains[start] = [start]
         else:
+            if ignore_invalid:
+                continue
             raise ValueError(
                 f"Expected a regular file at revision {revision}: {start}"
             )
@@ -886,6 +904,10 @@ def resolve_revision_symlinks(
     while active:
         hops += 1
         if hops > _MAX_SYMLINK_HOPS:
+            if ignore_invalid:
+                for start in active:
+                    chains.pop(start, None)
+                break
             first_target = next(iter(active.values()))
             raise ValueError(f"Cyclic policy symlink: {first_target}")
         if reader is None:
@@ -899,16 +921,31 @@ def resolve_revision_symlinks(
             oid = entries[current][1]
             link = blob_texts.get(oid)
             if link is None:
+                if ignore_invalid:
+                    chains.pop(start, None)
+                    continue
                 raise ValueError(
                     f"Invalid UTF-8 or unreadable symlink {current} at revision {revision}"
                 )
             if posixpath.isabs(link):
+                if ignore_invalid:
+                    chains.pop(start, None)
+                    continue
                 raise ValueError(f"Policy symlink escapes repository: {current}")
             target = posixpath.normpath(
                 posixpath.join(posixpath.dirname(current), link)
             )
-            _validate_repo_rel_path(target)
+            try:
+                _validate_repo_rel_path(target)
+            except ValueError:
+                if ignore_invalid:
+                    chains.pop(start, None)
+                    continue
+                raise
             if target in chains[start]:
+                if ignore_invalid:
+                    chains.pop(start, None)
+                    continue
                 raise ValueError(f"Cyclic policy symlink: {target}")
             chains[start].append(target)
             next_active[start] = target
@@ -927,6 +964,9 @@ def resolve_revision_symlinks(
         for start, target in next_active.items():
             entry = entries.get(target)
             if entry is None:
+                if ignore_invalid:
+                    chains.pop(start, None)
+                    continue
                 raise ValueError(
                     f"Rule or policy file does not exist at revision {revision}: {target}"
                 )
@@ -934,6 +974,9 @@ def resolve_revision_symlinks(
             if mode == "120000":
                 still_active[start] = target
             elif mode not in {"100644", "100755"}:
+                if ignore_invalid:
+                    chains.pop(start, None)
+                    continue
                 raise ValueError(
                     f"Expected a regular file at revision {revision}: {target}"
                 )

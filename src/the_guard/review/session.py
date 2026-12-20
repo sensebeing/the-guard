@@ -506,28 +506,16 @@ def _evaluate_applicable_policy_rules(
             if path not in doc_paths and modes.get(path) == "120000"
         ]
         if changed_symlinks:
-            try:
-                chains.update(
-                    resolve_revision_symlinks(
-                        repo_root,
-                        changed_symlinks,
-                        revision=eff_rev,
-                        tree_entries=entries,
-                        snapshot_modes=modes,
-                    )
+            chains.update(
+                resolve_revision_symlinks(
+                    repo_root,
+                    changed_symlinks,
+                    revision=eff_rev,
+                    ignore_invalid=True,
+                    tree_entries=entries,
+                    snapshot_modes=modes,
                 )
-            except ValueError:
-                for sym in changed_symlinks:
-                    with suppress(ValueError):
-                        chains.update(
-                            resolve_revision_symlinks(
-                                repo_root,
-                                (sym,),
-                                revision=eff_rev,
-                                tree_entries=entries,
-                                snapshot_modes=modes,
-                            )
-                        )
+            )
 
         def _doc_aliases(path: str) -> set[str]:
             return set(chains.get(path, (path,)))

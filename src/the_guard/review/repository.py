@@ -939,7 +939,11 @@ def _resolved_change_aliases(
     aliases = set(changed_paths)
     for revision in dict.fromkeys(revisions):
         if git_ok(repo_root, ["git", "cat-file", "-e", f"{revision}^{{commit}}"]):
-            aliases.update(resolved_document_paths(repo_root, revision, changed_paths))
+            aliases.update(
+                resolved_document_paths(
+                    repo_root, revision, changed_paths, ignore_invalid=True
+                )
+            )
     return aliases
 
 
