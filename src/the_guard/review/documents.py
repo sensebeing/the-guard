@@ -349,6 +349,7 @@ def resolved_document_aliases(
     revision: str,
     paths: Iterable[str],
     *,
+    ignore_invalid: bool = False,
     tree_entries: dict[str, tuple[str, str]] | None = None,
     symlink_chains: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, set[str]]:
@@ -365,7 +366,11 @@ def resolved_document_aliases(
     ]
     if symlink_paths:
         chains = resolve_revision_symlinks(
-            root, symlink_paths, revision=revision, tree_entries=entries
+            root,
+            symlink_paths,
+            revision=revision,
+            ignore_invalid=ignore_invalid,
+            tree_entries=entries,
         )
         if symlink_chains is not None:
             symlink_chains.update(chains)
@@ -374,9 +379,17 @@ def resolved_document_aliases(
     return aliases
 
 
-def resolved_document_paths(root: Path, revision: str, paths: Iterable[str]) -> set[str]:
+def resolved_document_paths(
+    root: Path,
+    revision: str,
+    paths: Iterable[str],
+    *,
+    ignore_invalid: bool = False,
+) -> set[str]:
     resolved: set[str] = set()
-    for alias_set in resolved_document_aliases(root, revision, paths).values():
+    for alias_set in resolved_document_aliases(
+        root, revision, paths, ignore_invalid=ignore_invalid
+    ).values():
         resolved.update(alias_set)
     return resolved
 

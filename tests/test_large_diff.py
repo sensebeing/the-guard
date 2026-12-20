@@ -13,6 +13,7 @@ from architecture_review_support import ArchitectureReviewTestCase, _git
 from the_guard import git_helpers
 from the_guard.config import load_config
 from the_guard.policy import load_policy
+from the_guard.review import cli as review_cli
 from the_guard.review.contract import REVIEW_CONTRACT_VERSION
 from the_guard.review.documents import (
     changed_document_paths,
@@ -29,8 +30,9 @@ from the_guard.review.prompt import (
     build_incremental_review_prompt,
     build_review_prompt,
 )
-from the_guard.review.engine import run_architecture_review
+from the_guard.review.engine import plan_architecture_review, run_architecture_review
 from the_guard.review.repository import (
+    _branch_change_overlaps_scope,
     _collect_branch_delta,
     _session_landed_in_merge_base,
     collect_review_scope,
@@ -42,6 +44,7 @@ from the_guard.review.repository import (
 from the_guard.review.session import (
     ReviewSessionState,
     _snapshot_document_bodies,
+    applicable_policy_rules,
     compute_review_contract_digest,
     scoped_contract_document_paths,
 )
@@ -1298,3 +1301,278 @@ class LargeDiffTests(ArchitectureReviewTestCase):
             )
         self.assertLessEqual(inc_symlinks.call_count, 4)
         self.assertLessEqual(len([cmd for cmd in inc_cmds if "cat-file" in cmd]), 8)
+
+    def test_resolve_revision_symlinks_strict_vs_ignore_invalid_and_o1_batching(self):
+        self.write(".claude/skills/demo/SKILL.md", b"# Demo skill\n")
+        self.write("docs/real.md", b"# Real doc\n")
+        (self.repo / ".agents").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".agents/skills").symlink_to("../.claude/skills")
+        (self.repo / "dangling.md").symlink_to("missing.md")
+        (self.repo / "abs_escape.md").symlink_to("/tmp/outside-file")
+        (self.repo / "sub").mkdir(parents=True, exist_ok=True)
+        (self.repo / "sub/rel_escape.md").symlink_to("../../outside.md")
+        (self.repo / "c1.md").symlink_to("c2.md")
+        (self.repo / "c2.md").symlink_to("c1.md")
+        (self.repo / "b").mkdir(parents=True, exist_ok=True)
+        (self.repo / "a").mkdir(parents=True, exist_ok=True)
+        (self.repo / "b/link2.md").symlink_to("../docs/real.md")
+        (self.repo / "a/link1.md").symlink_to("../b/link2.md")
+
+        # Build a 41-hop symlink chain exceeding _MAX_SYMLINK_HOPS (40).
+        hop_count = git_helpers._MAX_SYMLINK_HOPS + 1
+        for idx in range(hop_count):
+            target = f"h{idx + 1}.md" if idx + 1 < hop_count else "../docs/real.md"
+            (self.repo / "hops").mkdir(parents=True, exist_ok=True)
+            (self.repo / f"hops/h{idx}.md").symlink_to(target)
+
+        # Add multiple valid and directory symlinks to verify O(1) subprocess batching.
+        for idx in range(12):
+            self.write(f"batch/real_{idx:02d}.md", f"# Real {idx}\n".encode())
+            (self.repo / f"batch/valid_{idx:02d}.md").symlink_to(f"real_{idx:02d}.md")
+            (self.repo / f"batch/dir_{idx:02d}").symlink_to("../.claude/skills")
+
+        base_commit = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "add", "-A")
+        # Inject non-UTF-8 symlink target blob and a gitlink + symlink-to-gitlink directly into index.
+        bad_utf8_oid = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.repo,
+            input=b"\xff\xfe/bad.md",
+            capture_output=True,
+            check=True,
+        ).stdout.decode("ascii").strip()
+        _git(
+            self.repo,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"120000,{bad_utf8_oid},bad_utf8_link",
+        )
+        _git(
+            self.repo,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{base_commit},vendor/submod",
+        )
+        submod_link_oid = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.repo,
+            input=b"vendor/submod",
+            capture_output=True,
+            check=True,
+        ).stdout.decode("ascii").strip()
+        _git(
+            self.repo,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"120000,{submod_link_oid},link_to_submod",
+        )
+        _git(self.repo, "commit", "-m", "mixed valid and invalid symlinks")
+        head = _git(self.repo, "rev-parse", "HEAD")
+
+        # 1) Strict mode (default ignore_invalid=False) fails closed on every invalid/non-regular target.
+        for bad_path in (
+            ".agents/skills",
+            "dangling.md",
+            "abs_escape.md",
+            "sub/rel_escape.md",
+            "c1.md",
+            "hops/h0.md",
+            "bad_utf8_link",
+            "vendor/submod",
+            "link_to_submod",
+            ".claude/skills",
+            "../outside.md",
+            "/tmp/abs.md",
+        ):
+            with self.subTest(strict_bad=bad_path):
+                with self.assertRaises(ValueError):
+                    git_helpers.resolve_revision_symlinks(
+                        self.repo, [bad_path], revision=head
+                    )
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            resolved_document_paths(self.repo, head, [".agents/skills"])
+
+        # 2) ignore_invalid=True drops every invalid entry while keeping valid chains in O(1) subprocesses.
+        mixed_paths = [
+            ".agents/skills",
+            "dangling.md",
+            "abs_escape.md",
+            "sub/rel_escape.md",
+            "c1.md",
+            "bad_utf8_link",
+            "vendor/submod",
+            "link_to_submod",
+            ".claude/skills",
+            "missing.md",
+            "../outside.md",
+            "/tmp/abs.md",
+            "a/link1.md",
+            "docs/real.md",
+            *(f"batch/dir_{idx:02d}" for idx in range(12)),
+            *(f"batch/valid_{idx:02d}.md" for idx in range(12)),
+        ]
+        commands: list[list[str]] = []
+        with self.record_git(commands):
+            resolved = git_helpers.resolve_revision_symlinks(
+                self.repo, mixed_paths, revision=head, ignore_invalid=True
+            )
+        expected = {
+            "a/link1.md": ("a/link1.md", "b/link2.md", "docs/real.md"),
+            "docs/real.md": ("docs/real.md",),
+            **{
+                f"batch/valid_{idx:02d}.md": (
+                    f"batch/valid_{idx:02d}.md",
+                    f"batch/real_{idx:02d}.md",
+                )
+                for idx in range(12)
+            },
+        }
+        self.assertEqual(resolved, expected)
+        self.assertLessEqual(len(commands), 8)
+
+        # Over-hop symlink chain is dropped under ignore_invalid=True without breaking valid siblings.
+        over_hop_resolved = git_helpers.resolve_revision_symlinks(
+            self.repo,
+            ["hops/h0.md", "a/link1.md", ".agents/skills"],
+            revision=head,
+            ignore_invalid=True,
+        )
+        self.assertEqual(
+            over_hop_resolved,
+            {"a/link1.md": ("a/link1.md", "b/link2.md", "docs/real.md")},
+        )
+
+        # resolved_document_paths(..., ignore_invalid=True) keeps direct paths and resolves valid symlinks.
+        doc_paths = resolved_document_paths(
+            self.repo,
+            head,
+            [".agents/skills", "dangling.md", "a/link1.md"],
+            ignore_invalid=True,
+        )
+        self.assertEqual(
+            doc_paths,
+            {".agents/skills", "dangling.md", "a/link1.md", "b/link2.md", "docs/real.md"},
+        )
+
+    def test_directory_symlink_in_sibling_and_branch_changes_does_not_fail_review_scope_or_plan(self):
+        self.write(
+            ".guard/config.json",
+            json.dumps(
+                {
+                    "topology": {
+                        "layers": {"domain": ["domain"]},
+                        "modules": [
+                            {"path": "services/a", "layer": "domain", "dependencies": [], "role": "owner a"},
+                            {"path": "services/b", "layer": "domain", "dependencies": [], "role": "owner b"},
+                        ],
+                    },
+                    "review": {"blueprint_globs": ["docs/plans/*.md"]},
+                }
+            ).encode(),
+        )
+        self.write(".claude/skills/demo/SKILL.md", b"# Skill\n")
+        self.write("services/a/app.py", b"A = 1\n")
+        self.write("services/b/app.py", b"B = 1\n")
+        self.write("docs/plans/shared.md", b"# Shared plan\n")
+        base = self.commit("base with skills directory and modules")
+        _git(self.repo, "branch", "-f", "main", base)
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+
+        # Sibling branch commits a directory symlink (.agents/skills -> ../.claude/skills)
+        # alongside a task blueprint and gets reviewed so a retained session exists.
+        _git(self.repo, "switch", "-C", "sibling-dir-symlink", base)
+        (self.repo / ".agents").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".agents/skills").symlink_to("../.claude/skills")
+        self.write("docs/plans/sibling.md", b"# Sibling blueprint\n")
+        self.write("services/a/app.py", b"A = 2\n")
+        self.commit("sibling adds directory symlink and blueprint")
+        run_architecture_review(
+            self.repo,
+            reviewer_fn=lambda _: {
+                "verdict": "GO",
+                "summary": "reviewed sibling",
+                "blocking_findings": [],
+            },
+        )
+        sibling_session = load_review_session(self.repo, branch="sibling-dir-symlink")
+        assert sibling_session is not None
+        self.assertIn("docs/plans/sibling.md", sibling_session.task_blueprint_anchors)
+
+        # Candidate branch starts from main, adds its own directory symlink and dangling symlink
+        # alongside a valid symlink and production edit (disjoint from sibling branch).
+        _git(self.repo, "switch", "-C", "topic-with-dir-symlink", base)
+        (self.repo / ".cursor").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".cursor/skills").symlink_to("../.claude/skills")
+        (self.repo / "dangling-note.txt").symlink_to("no-such-file.txt")
+        (self.repo / "docs/plans/shared-alias.md").symlink_to("shared.md")
+        self.write("services/b/app.py", b"B = 2\n")
+        head = self.commit("topic adds directory symlink and edits module b")
+
+        # 1) collect_review_scope and _branch_change_overlaps_scope succeed without CHECKER_UNAVAILABLE.
+        scope = collect_review_scope(self.repo)
+        self.assertIn(".cursor/skills", scope.changed_files)
+        self.assertIn("services/b/app.py", scope.reviewable_files)
+        self.assertNotIn("docs/plans/sibling.md", scope.task_blueprint_anchors)
+        self.assertFalse(_branch_change_overlaps_scope(self.repo, scope, sibling_session))
+
+        # 2) Valid regular-file symlink alias overlap still works when sibling touches the target.
+        _git(self.repo, "switch", "-C", "sibling-alias-overlap", base)
+        self.write("docs/plans/shared.md", b"# Shared plan updated\n")
+        self.commit("sibling updates shared plan")
+        run_architecture_review(
+            self.repo,
+            reviewer_fn=lambda _: {
+                "verdict": "GO",
+                "summary": "reviewed shared plan",
+                "blocking_findings": [],
+            },
+        )
+        overlap_session = load_review_session(self.repo, branch="sibling-alias-overlap")
+        assert overlap_session is not None
+        _git(self.repo, "switch", "topic-with-dir-symlink")
+        self.assertTrue(_branch_change_overlaps_scope(self.repo, scope, overlap_session))
+
+        # 3) applicable_policy_rules resolves changed_symlinks in one batched ignore_invalid=True call.
+        cfg = load_config(self.repo, revision=head)
+        pol = load_policy(self.repo, revision=head, config=cfg)
+        with patch(
+            "the_guard.review.session.resolve_revision_symlinks",
+            wraps=git_helpers.resolve_revision_symlinks,
+        ) as sess_symlinks:
+            applicable_policy_rules(
+                pol, scope, cfg, {"services/b"}, repo_root=self.repo, revision=head
+            )
+        self.assertEqual(sess_symlinks.call_count, 1)
+        self.assertTrue(sess_symlinks.call_args.kwargs.get("ignore_invalid"))
+
+        # 4) plan_architecture_review and `guard review --plan --json` succeed (exit 0, not exit 3).
+        with tempfile.TemporaryDirectory() as fake_td:
+            fake_home = Path(fake_td) / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            fake_bin = fake_home / ".local/bin"
+            fake_bin.mkdir(parents=True)
+            claude_bin = fake_bin / "claude"
+            claude_bin.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            claude_bin.chmod(0o755)
+            (fake_home / ".claude/.credentials.json").write_text(
+                json.dumps({"claudeAiOauth": {"accessToken": "tok"}}),
+                encoding="utf-8",
+            )
+            ro_env = {
+                "HOME": str(fake_home),
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "THE_GUARD_REVIEW_PROVIDER": "claude",
+            }
+            plan = plan_architecture_review(self.repo, env=ro_env)
+            self.assertEqual(plan.mode, "full")
+            self.assertEqual(plan.provider, "claude")
+            self.assertEqual(plan.static_findings, ())
+            with patch.dict("os.environ", ro_env, clear=False):
+                code = review_cli.main(
+                    ["--repo-root", str(self.repo), "--plan", "--json"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 0)
