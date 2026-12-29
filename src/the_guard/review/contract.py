@@ -53,6 +53,11 @@ DEFAULT_STALL_TIMEOUT_SECONDS = 600.0
 DEFAULT_MAX_RUNAWAY_SECONDS = 1800.0
 POST_EOF_WAIT_TIMEOUT_SECONDS = 15.0
 DEFAULT_INCREMENTAL_DIFF_MAX_CHARS = 24000
+DEFAULT_FULL_INLINE_DIFF_MAX_CHARS = 48_000
+DEFAULT_FULL_INLINE_MAX_FILES = 15
+DEFAULT_SHARD_MIN_FILES = 25
+DEFAULT_MAX_SHARDS = 4
+DEFAULT_TARGET_FILES_PER_SHARD = 18
 DEFAULT_PROVIDER_COOLDOWN_SECONDS = 900.0
 DEFAULT_REVIEW_EFFORT = "high"
 MAX_REVIEWER_NOTE_CHARS = 8000
@@ -101,6 +106,15 @@ class SubmoduleChange:
     path: str
     old_sha: str
     new_sha: str
+
+
+@dataclass(frozen=True)
+class ReviewShard:
+    index: int
+    total: int
+    modules: tuple[str, ...]
+    owned_files: tuple[str, ...]
+    shared_context_files: tuple[str, ...]
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,10 @@ import json
 import logging
 import os
 import re
+import tempfile
+import threading
 import time
+import uuid
 from collections import Counter
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import suppress
@@ -63,6 +66,7 @@ MAX_RETAINED_SESSIONS = 32
 MAX_RETAINED_RECEIPTS = 200
 _CODEX_HOME_KEY_RE = re.compile(r"[0-9a-f]{16}")
 _LOGGER = logging.getLogger(__name__)
+_LOG_INDEX_LOCK = threading.Lock()
 _SCOPED_RULE_KEYS = (
     "retired_tables",
     "forbidden_patterns",
@@ -1903,6 +1907,21 @@ def review_logs_dir(common_dir: Path, env: dict[str, str] | None = None) -> Path
     return common_dir / "the-guard-logs"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    tmp_path = Path(tmp_str)
+    try:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        with handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    finally:
+        if fd != -1:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+
+
 class ReviewRunLogger:
     """Streams real-time reviewer CLI events and metadata to a bounded fixed log directory."""
 
@@ -1928,6 +1947,8 @@ class ReviewRunLogger:
         contract_change_causes: tuple[str, ...] = (),
         contract_change_details: tuple[str, ...] = (),
         env: dict[str, str] | None = None,
+        update_latest: bool = True,
+        run_tag: str = "",
     ) -> None:
         self.worktree = str(worktree_path.resolve())
         self.branch = branch
@@ -1947,12 +1968,16 @@ class ReviewRunLogger:
         self.prompt_bytes = len(prompt.encode("utf-8"))
         self.contract_change_causes = contract_change_causes
         self.contract_change_details = contract_change_details
+        self.update_latest = update_latest
         self.started_at = datetime.now(UTC).isoformat()
         self._start_mono = time.monotonic()
 
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+        clean_tag = re.sub(r"[^A-Za-z0-9_-]+", "", run_tag.strip())
+        unique = uuid.uuid4().hex[:6]
+        suffix = f"{clean_tag}-{unique}" if clean_tag else unique
         self.run_id = (
-            f"{ts}-{os.getpid()}-{head_sha[:10]}-{patch_digest[:8]}-{provider}-{mode}"
+            f"{ts}-{os.getpid()}-{head_sha[:10]}-{patch_digest[:8]}-{provider}-{mode}-{suffix}"
         )
         self.log_dir = review_logs_dir(common_dir, env)
         self.prompt_path = self.log_dir / f"{self.run_id}.prompt.md"
@@ -2039,15 +2064,16 @@ class ReviewRunLogger:
             error=error,
         )
         try:
-            index_path = self.log_dir / "index.jsonl"
-            with index_path.with_suffix(".lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                with suppress(FileNotFoundError):
-                    if index_path.stat().st_size >= MAX_INDEX_LOG_BYTES:
-                        os.replace(index_path, index_path.with_name("index.jsonl.1"))
-                with index_path.open("a", encoding="utf-8") as fp:
-                    fp.write(json.dumps(meta, ensure_ascii=False) + "\n")
-                self._prune_old_runs()
+            with _LOG_INDEX_LOCK:
+                index_path = self.log_dir / "index.jsonl"
+                with index_path.with_suffix(".lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    with suppress(FileNotFoundError):
+                        if index_path.stat().st_size >= MAX_INDEX_LOG_BYTES:
+                            os.replace(index_path, index_path.with_name("index.jsonl.1"))
+                    with index_path.open("a", encoding="utf-8") as fp:
+                        fp.write(json.dumps(meta, ensure_ascii=False) + "\n")
+                    self._prune_old_runs()
         except OSError:
             pass
         return self.events_path
@@ -2153,11 +2179,12 @@ class ReviewRunLogger:
             payload["contract_change_details"] = list(self.contract_change_details)
         try:
             serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-            self.meta_path.write_text(serialized, encoding="utf-8")
-            (self.log_dir / f"latest-{self.worktree_key}.json").write_text(
-                serialized, encoding="utf-8"
-            )
-            (self.log_dir / "latest.json").write_text(serialized, encoding="utf-8")
+            _atomic_write_text(self.meta_path, serialized)
+            if self.update_latest:
+                _atomic_write_text(
+                    self.log_dir / f"latest-{self.worktree_key}.json", serialized
+                )
+                _atomic_write_text(self.log_dir / "latest.json", serialized)
         except OSError:
             pass
         return payload

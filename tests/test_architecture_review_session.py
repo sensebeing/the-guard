@@ -2169,9 +2169,28 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             _git(repo, "commit", "-m", "add production and test/lock files")
 
             scope = collect_review_scope(repo)
-            prompt = build_review_prompt(repo, scope)
+            # Branch A: small/medium diff (<=15 files and <=48KB) inlines in full with no redundant Batch 1/
+            inlined_prompt = build_review_prompt(repo, scope)
+            self.assertIn("SECRET_INLINE_DIFF_MARKER", inlined_prompt)
+            self.assertIn("all inlined below; do NOT re-read these diffs via git diff", inlined_prompt)
+            self.assertNotIn("Batch 1/", inlined_prompt)
+            self.assertNotIn("Test Batch 1/1", inlined_prompt)
+            self.assertIn("Git Snapshot Isolation", inlined_prompt)
 
-            # Raw diff body must NOT be stuffed into Turn 1 prompt
+            # Branch B: over inline budget keeps tier-0 production inlined and generates Test Batch 1/1 for omitted tests
+            bounded_prompt = build_review_prompt(
+                repo, scope, env={"THE_GUARD_FULL_INLINE_DIFF_MAX_CHARS": "320"}
+            )
+            self.assertIn("SECRET_INLINE_DIFF_MARKER", bounded_prompt)
+            self.assertIn("Session Batch Read Plan", bounded_prompt)
+            self.assertIn("Test Batch 1/1", bounded_prompt)
+            self.assertIn("Omitted production/contracts 0, tests 2", bounded_prompt)
+
+            # Branch C: THE_GUARD_FULL_INLINE_DIFF_MAX_CHARS=0 disables Turn 1 inline diff completely
+            prompt = build_review_prompt(
+                repo, scope, env={"THE_GUARD_FULL_INLINE_DIFF_MAX_CHARS": "0"}
+            )
+            # Raw diff body must NOT be stuffed into Turn 1 prompt when inline is disabled
             self.assertNotIn("SECRET_INLINE_DIFF_MARKER", prompt)
             # Production file is listed in core production manifest and batch git diff command
             self.assertIn("services/catalog/service.py", prompt)
@@ -4564,8 +4583,9 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 base_session_digest,
             )
             policy_prompt = build_review_prompt(repo, policy_scope, policy=updated_policy, config=base_cfg)
-            self.assertIn("## Root architecture & agent instructions: CLAUDE.md", policy_prompt)
-            self.assertNotIn("# Machine Policy Updated", policy_prompt)
+            policy_prompt_docs = policy_prompt.split("## Full branch scope", 1)[0]
+            self.assertIn("## Root architecture & agent instructions: CLAUDE.md", policy_prompt_docs)
+            self.assertNotIn("# Machine Policy Updated", policy_prompt_docs)
 
             # 4) Explicitly configured instruction_file must resolve to a readable non-empty file
             # across load_policy, digest consumers, prompt rendering, and run_architecture_review.

@@ -4388,10 +4388,12 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             )
             self.assertNotEqual(digest_v1, digest_v2)
             stale_prompt = build_review_prompt(repo, scope2, config=cfg2, policy=pol2, preflight=preflight)
-            self.assertIn("RAW_FORBIDDEN_REGEX_V2", stale_prompt)
+            stale_topo = stale_prompt.split("## Declared topology\n", 1)[1].split("\n## ", 1)[0]
+            self.assertIn("RAW_FORBIDDEN_REGEX_V2", stale_topo)
             preflight2 = evaluate_snapshot_preflight(repo)
             prompt2 = build_review_prompt(repo, scope2, config=cfg2, policy=pol2, preflight=preflight2)
-            self.assertNotIn("RAW_FORBIDDEN_REGEX_V2", prompt2)
+            topo2 = prompt2.split("## Declared topology\n", 1)[1].split("\n## ", 1)[0]
+            self.assertNotIn("RAW_FORBIDDEN_REGEX_V2", topo2)
             self.assertIn("inspect its diff directly via the batch diff", prompt2)
 
             # 3) CLI `guard review run` forwards its verified SnapshotPreflight to run_architecture_review.
