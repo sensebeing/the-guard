@@ -1657,6 +1657,7 @@ def build_shard_synthesis_prompt(
     *,
     allowed_rule_ids: Sequence[str],
     config: GuardConfig | None = None,
+    policy: Policy | None = None,
     reviewer_note: str = "",
 ) -> str:
     """Build a compact Reduce prompt to merge shard findings and verify cross-shard contracts."""
@@ -1699,6 +1700,17 @@ def build_shard_synthesis_prompt(
         "3. **High-Signal Blocking Only**: Emit only concrete hard-blocking defects (no style/naming nits or hypothetical "
         "suggestions). Every cross-shard defect found here must be included in `blocking_findings` with `initial_full_scope`.",
     ]
+    if policy is not None:
+        allowed_set = set(allowed_rule_ids)
+        manifest_lines = [
+            f"- `{rule.id}` [{', '.join(rule.scope)}]: {rule.summary}"
+            for rule in policy.rules
+            if not allowed_set or rule.id in allowed_set
+        ]
+        if manifest_lines:
+            sections.append(
+                "## Blocking Policy Rule Manifest\n" + "\n".join(manifest_lines)
+            )
     if reviewer_note.strip():
         sections.extend(
             ["## Developer evidence", _sanitize_reviewer_note(reviewer_note)]

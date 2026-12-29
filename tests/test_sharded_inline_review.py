@@ -11,6 +11,7 @@ from unittest import mock
 
 from architecture_review_support import ArchitectureReviewTestCase, _git
 from the_guard.config import load_config
+from the_guard.policy import load_policy
 from the_guard.review.contract import (
     BlockingFinding,
     ReviewOutput,
@@ -606,6 +607,8 @@ class ShardedInlineReviewTests(ArchitectureReviewTestCase):
             self.assertEqual(synth_calls[0]["effort"], "medium")
             self.assertIn("Anti-Silent-Drop", synth_calls[0]["prompt"])
             self.assertIn("Cross-Shard Contract Consistency", synth_calls[0]["prompt"])
+            self.assertIn("## Blocking Policy Rule Manifest", synth_calls[0]["prompt"])
+            self.assertIn("- `guard.single-source-of-truth` [backend]: One canonical owner.", synth_calls[0]["prompt"])
             self.assertIn("Split owner across shards", synth_calls[0]["prompt"])
 
             main_key = synth_calls[0]["codex_home_key"]
@@ -723,6 +726,8 @@ class ShardedInlineReviewTests(ArchitectureReviewTestCase):
 
             s1 = ReviewShard(1, 2, ("services/core",), scope16.reviewable_files[:8], ())
             s2 = ReviewShard(2, 2, ("services/other",), scope16.reviewable_files[8:], ("AGENTS.md",))
+            cfg16 = load_config(repo, revision=scope16.head_sha)
+            pol16 = load_policy(repo, revision=scope16.head_sha, config=cfg16)
             synth = build_shard_synthesis_prompt(
                 repo,
                 scope16,
@@ -732,9 +737,13 @@ class ShardedInlineReviewTests(ArchitectureReviewTestCase):
                     ReviewOutput("GO", "s2 ok", (), scope16.head_sha),
                 ),
                 allowed_rule_ids=("guard.single-source-of-truth",),
+                config=cfg16,
+                policy=pol16,
             )
             self.assertIn("Anti-Silent-Drop", synth)
             self.assertIn("Cross-Shard Contract Consistency", synth)
+            self.assertIn("## Blocking Policy Rule Manifest", synth)
+            self.assertIn("- `guard.single-source-of-truth` [backend]: One canonical owner.", synth)
             self.assertIn("s1 ok", synth)
             self.assertIn("s2 ok", synth)
             self.assertEqual(shards, ())
