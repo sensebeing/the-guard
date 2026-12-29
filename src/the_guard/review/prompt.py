@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
+import os
 import re
 import shlex
 from collections.abc import Collection, Mapping, Sequence
@@ -21,11 +23,20 @@ from ..config import (
 )
 from ..git_helpers import read_repository_files_batch
 from ..policy import Policy, Rule, load_policy, validate_instruction_file
+from ..topology.imports import owner_module
 from .contract import (
+    DEFAULT_FULL_INLINE_DIFF_MAX_CHARS,
+    DEFAULT_FULL_INLINE_MAX_FILES,
     DEFAULT_INCREMENTAL_DIFF_MAX_CHARS,
+    DEFAULT_MAX_SHARDS,
+    DEFAULT_SHARD_MIN_FILES,
+    DEFAULT_TARGET_FILES_PER_SHARD,
     MAX_REVIEWER_NOTE_CHARS,
+    POLICY_REVIEWABLE_EXACT_PATHS,
     IncrementalReviewScope,
+    ReviewOutput,
     ReviewScope,
+    ReviewShard,
     SnapshotPreflight,
 )
 from .repository import (
@@ -202,6 +213,7 @@ def _parse_numstat_entries(
         repo_root,
         "diff",
         "--numstat",
+        "-z",
         "--no-renames",
         f"{base_sha}..{head_sha}",
         *pathspecs,
@@ -219,8 +231,10 @@ def _parse_numstat_entries(
         )
     )
     entries = []
-    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
-        parts = line.split("\t", 2)
+    for record in proc.stdout.split(b"\0"):
+        if not record:
+            continue
+        parts = record.decode("utf-8", errors="replace").split("\t", 2)
         if len(parts) == 3:
             added, deleted, path = parts
             if selected and path not in selected:
@@ -386,6 +400,73 @@ def _render_scope_manifest_section(
     return "\n".join(lines)
 
 
+def _parse_non_negative_int(
+    env: Mapping[str, str] | None, key: str, default: int
+) -> int:
+    eff_env = os.environ if env is None else env
+    raw = eff_env.get(key, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def _full_inline_diff_max_chars(env: Mapping[str, str] | None = None) -> int:
+    return _parse_non_negative_int(
+        env, "THE_GUARD_FULL_INLINE_DIFF_MAX_CHARS", DEFAULT_FULL_INLINE_DIFF_MAX_CHARS
+    )
+
+
+def _full_inline_max_files(env: Mapping[str, str] | None = None) -> int:
+    return _parse_non_negative_int(
+        env, "THE_GUARD_FULL_INLINE_MAX_FILES", DEFAULT_FULL_INLINE_MAX_FILES
+    )
+
+
+def _shard_min_files(env: Mapping[str, str] | None = None) -> int:
+    return _parse_non_negative_int(
+        env, "THE_GUARD_SHARD_MIN_FILES", DEFAULT_SHARD_MIN_FILES
+    )
+
+
+def _max_shards(env: Mapping[str, str] | None = None) -> int:
+    eff_env = os.environ if env is None else env
+    raw = eff_env.get("THE_GUARD_MAX_SHARDS", "").strip()
+    if not raw:
+        return DEFAULT_MAX_SHARDS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_SHARDS
+    return max(2, min(8, value))
+
+
+def _git_c_quote_path(path: str) -> str:
+    escaped = (
+        path.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\a", "\\a")
+        .replace("\b", "\\b")
+        .replace("\f", "\\f")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace("\v", "\\v")
+    )
+    return f'"{escaped}"'
+
+
+def _git_diff_header_matches(header_line: str, path: str) -> bool:
+    return (
+        header_line == f"diff --git a/{path} b/{path}"
+        or header_line
+        == f"diff --git {_git_c_quote_path(f'a/{path}')} {_git_c_quote_path(f'b/{path}')}"
+    )
+
+
 def _render_bounded_diff_section(
     repo_root: Path,
     base_sha: str,
@@ -396,16 +477,46 @@ def _render_bounded_diff_section(
     paths: Sequence[str] = (),
     config: GuardConfig | None = None,
 ) -> str:
+    pathspecs = _literal_pathspecs(paths)
     diff = _git(
         repo_root,
+        "-c",
+        "core.quotePath=false",
         "diff",
         "--unified=5",
         "--no-renames",
         f"{base_sha}..{head_sha}",
-        *_literal_pathspecs(paths),
+        *pathspecs,
     ).stdout.decode("utf-8", errors="replace")
     if len(diff) <= max_chars:
-        return f"\n## {title}\n```diff\n" + diff + "\n```"
+        if paths:
+            header = (
+                f"\n## {title}: {len(paths)} changed files "
+                "(all inlined below; do NOT re-read these diffs via git diff — "
+                "only use git show/grep for surrounding callers or full-file context)"
+            )
+        else:
+            header = f"\n## {title}"
+        return f"{header}\n```diff\n{diff}\n```"
+    ordered_raw = _git(
+        repo_root,
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        f"{base_sha}..{head_sha}",
+        *pathspecs,
+    ).stdout
+    ordered_paths = [
+        raw.decode("utf-8", errors="replace")
+        for raw in ordered_raw.split(b"\0")
+        if raw
+    ]
+    selected = set(paths)
+    if selected and set(ordered_paths) != selected:
+        raise RuntimeError(
+            "Bounded diff path mismatch; cannot produce a complete read plan"
+        )
     config = config or load_config(repo_root, revision=head_sha)
     contract_paths = resolved_contract_paths(repo_root, config, head_sha)
     contract_paths.update(
@@ -414,24 +525,43 @@ def _render_bounded_diff_section(
         )
     )
     chunks = [c for c in re.split(r"(?m)^(?=diff --git )", diff) if c.strip()]
+    if len(chunks) != len(ordered_paths):
+        raise RuntimeError(
+            "Bounded diff chunk count mismatch; cannot produce a complete read plan"
+        )
+    paired_chunks: list[tuple[str, str]] = []
+    for path, chunk in zip(ordered_paths, chunks, strict=True):
+        first_line = chunk.splitlines()[0] if chunk else ""
+        if not _git_diff_header_matches(first_line, path):
+            raise RuntimeError(
+                f"Bounded diff chunk header mismatch for {path!r}; cannot produce a complete read plan"
+            )
+        paired_chunks.append((path, chunk))
 
-    def target(chunk: str) -> str:
-        match = re.match(r'^diff --git "?a/.*?"? "?b/(.*?)"?$', chunk.splitlines()[0])
-        return match.group(1) if match else chunk.splitlines()[0]
-
-    chunks.sort(
-        key=lambda c: _classify_file_tier(
-            target(c), config, contract_paths=contract_paths
+    paired_chunks.sort(
+        key=lambda item: _classify_file_tier(
+            item[0], config, contract_paths=contract_paths
         )
     )
-    kept, omitted = [], []
+    kept: list[str] = []
+    kept_paths: list[str] = []
+    omitted: list[str] = []
     used = 0
-    for chunk in chunks:
+    for path, chunk in paired_chunks:
         if not omitted and used + len(chunk) <= max_chars:
             kept.append(chunk)
+            kept_paths.append(path)
             used += len(chunk)
         else:
-            omitted.append(target(chunk))
+            omitted.append(path)
+    expected_set = set(ordered_paths)
+    if (
+        not set(kept_paths).isdisjoint(omitted)
+        or (set(kept_paths) | set(omitted)) != expected_set
+    ):
+        raise RuntimeError(
+            "Bounded diff partition mismatch; cannot produce a complete read plan"
+        )
     prod_count = sum(
         _classify_file_tier(path, config, contract_paths=contract_paths) < 2
         for path in omitted
@@ -972,6 +1102,8 @@ def _snapshot_context(
     prior_reviewed_sha: str = "",
     task_blueprint_anchors: Mapping[str, str | tuple[str, ...]] | None = None,
     preflight: SnapshotPreflight | None = None,
+    static_preflight_verified: bool | None = None,
+    blueprint_changed_files: Collection[str] | None = None,
 ) -> _ReviewSnapshotContext:
     config = config or load_config(repo_root, revision=scope.head_sha)
     declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
@@ -1090,7 +1222,7 @@ def _snapshot_context(
     )
     selection = resolve_task_design_blueprints(
         repo_root,
-        scope.changed_files,
+        scope.changed_files if blueprint_changed_files is None else blueprint_changed_files,
         base_sha=scope.merge_base,
         head_sha=scope.head_sha,
         config=config,
@@ -1141,8 +1273,12 @@ def _snapshot_context(
         topology_projected=topology_projected,
         pointer_boundary_docs=pointer_boundary_docs,
         static_preflight_verified=(
-            isinstance(preflight, SnapshotPreflight)
-            and preflight.verified_for(scope, config)
+            static_preflight_verified
+            if static_preflight_verified is not None
+            else (
+                isinstance(preflight, SnapshotPreflight)
+                and preflight.verified_for(scope, config)
+            )
         ),
     )
 
@@ -1230,6 +1366,7 @@ def build_review_prompt(
     policy: Policy | None = None,
     config: GuardConfig | None = None,
     preflight: SnapshotPreflight | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> str:
     config = config or load_config(repo_root, revision=scope.head_sha)
     policy = policy or load_policy(repo_root, revision=scope.head_sha, config=config)
@@ -1274,16 +1411,31 @@ def build_review_prompt(
             ["## Developer evidence", _sanitize_reviewer_note(reviewer_note)]
         )
     if scope.reviewable_files:
-        sections.append(
-            _render_scope_manifest_section(
-                repo_root,
-                scope.merge_base,
-                scope.head_sha,
-                title="Full branch scope",
-                paths=scope.reviewable_files,
-                config=config,
+        inline_max_chars = _full_inline_diff_max_chars(env)
+        inline_max_files = _full_inline_max_files(env)
+        if inline_max_chars > 0 and len(scope.reviewable_files) <= inline_max_files:
+            sections.append(
+                _render_bounded_diff_section(
+                    repo_root,
+                    scope.merge_base,
+                    scope.head_sha,
+                    title="Full branch scope",
+                    max_chars=inline_max_chars,
+                    paths=scope.reviewable_files,
+                    config=config,
+                )
             )
-        )
+        else:
+            sections.append(
+                _render_scope_manifest_section(
+                    repo_root,
+                    scope.merge_base,
+                    scope.head_sha,
+                    title="Full branch scope",
+                    paths=scope.reviewable_files,
+                    config=config,
+                )
+            )
     for sub in scope.submodule_changes:
         sections.append(
             _render_scope_manifest_section(
@@ -1293,6 +1445,382 @@ def build_review_prompt(
                 title=f"Submodule {sub.path}",
             )
         )
+    sections.append(_output_contract(scope, allowed_rule_ids=allowed_rule_ids))
+    return "\n".join(sections)
+
+
+def partition_review_shards(
+    repo_root: Path,
+    scope: ReviewScope,
+    config: GuardConfig | None = None,
+    *,
+    max_shards: int | None = None,
+    min_files: int | None = None,
+    target_files_per_shard: int = DEFAULT_TARGET_FILES_PER_SHARD,
+    env: Mapping[str, str] | None = None,
+) -> tuple[ReviewShard, ...]:
+    """Deterministically partition large cross-module full scopes into disjoint module shards."""
+    eff_min_files = _shard_min_files(env) if min_files is None else min_files
+    eff_max_shards = (
+        _max_shards(env) if max_shards is None else max(2, min(8, max_shards))
+    )
+    eff_target = max(1, target_files_per_shard)
+    if (
+        scope.submodule_changes
+        or eff_min_files <= 0
+        or len(scope.reviewable_files) <= eff_min_files
+    ):
+        return ()
+
+    config = config or load_config(repo_root, revision=scope.head_sha)
+    declared_modules = {m["path"]: m for m in config.topology.get("modules", ())}
+    declared_paths = list(declared_modules)
+    module_files: dict[str, set[str]] = {}
+    touched, _, _ = resolve_scope_modules(
+        repo_root,
+        scope,
+        config,
+        revision=scope.head_sha,
+        module_files=module_files,
+    )
+
+    groups: dict[str, list[str]] = {}
+    file_to_group: dict[str, str] = {}
+    for path in sorted(scope.reviewable_files):
+        owner = owner_module(path, declared_paths)
+        if owner is not None:
+            group = owner
+        else:
+            matched_modules = sorted(
+                mod for mod, paths in module_files.items() if path in paths
+            )
+            group = matched_modules[0] if len(matched_modules) == 1 else "<unbound>"
+        groups.setdefault(group, []).append(path)
+        file_to_group[path] = group
+
+    if len(groups) < 2:
+        return ()
+
+    contract_paths = resolved_contract_paths(repo_root, config, scope.head_sha)
+    contract_paths.update(
+        resolved_contract_paths(
+            repo_root,
+            load_config(repo_root, revision=scope.merge_base, allow_historical=True),
+            scope.merge_base,
+        )
+    )
+    root_shared_paths = architecture_document_paths(config) | POLICY_REVIEWABLE_EXACT_PATHS
+    shared_foundation_modules = {
+        mod
+        for mod in touched
+        if declared_modules.get(mod, {}).get("layer") == "foundation"
+        and sum(
+            1
+            for other in touched
+            if other != mod
+            and mod in declared_modules.get(other, {}).get("dependencies", ())
+        )
+        >= 2
+    }
+    shared_boundary_paths = {
+        path
+        for path in scope.reviewable_files
+        if sum(1 for paths in module_files.values() if path in paths) >= 2
+    }
+    shared_pool = {
+        path
+        for path in scope.reviewable_files
+        if _classify_file_tier(path, config, contract_paths=contract_paths) == 0
+        and (
+            path in root_shared_paths
+            or path.startswith(".guard/")
+            or path in shared_boundary_paths
+            or file_to_group.get(path) in shared_foundation_modules
+        )
+    }
+
+    shard_count = min(
+        eff_max_shards,
+        len(groups),
+        max(2, math.ceil(len(scope.reviewable_files) / eff_target)),
+    )
+    bins: list[tuple[list[str], list[str]]] = [([], []) for _ in range(shard_count)]
+    for module_name, files in sorted(
+        groups.items(), key=lambda item: (-len(item[1]), item[0])
+    ):
+        bin_idx = min(range(shard_count), key=lambda idx: (len(bins[idx][1]), idx))
+        bins[bin_idx][0].append(module_name)
+        bins[bin_idx][1].extend(files)
+
+    non_empty_bins = [
+        (tuple(sorted(mods)), tuple(sorted(files)))
+        for mods, files in bins
+        if files
+    ]
+    total = len(non_empty_bins)
+    if total < 2:
+        return ()
+
+    return tuple(
+        ReviewShard(
+            index=idx,
+            total=total,
+            modules=mods,
+            owned_files=owned,
+            shared_context_files=tuple(sorted(shared_pool - set(owned))),
+        )
+        for idx, (mods, owned) in enumerate(non_empty_bins, start=1)
+    )
+
+
+def build_shard_review_prompt(
+    repo_root: Path,
+    scope: ReviewScope,
+    shard: ReviewShard,
+    *,
+    prior_session: ReviewSessionState | None = None,
+    reviewer_note: str = "",
+    policy: Policy | None = None,
+    config: GuardConfig | None = None,
+    preflight: SnapshotPreflight | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Build a module-focused full review prompt for one parallel Map shard."""
+    config = config or load_config(repo_root, revision=scope.head_sha)
+    policy = policy or load_policy(repo_root, revision=scope.head_sha, config=config)
+    shard_scope = ReviewScope(
+        base_ref=scope.base_ref,
+        merge_base=scope.merge_base,
+        head_sha=scope.head_sha,
+        changed_files=shard.owned_files,
+        reviewable_files=shard.owned_files,
+        submodule_changes=(),
+        patch_digest=scope.patch_digest,
+        task_blueprint_anchors=scope.task_blueprint_anchors,
+    )
+    preflight_verified = (
+        isinstance(preflight, SnapshotPreflight)
+        and preflight.verified_for(scope, config)
+    )
+    shard_context = _snapshot_context(
+        repo_root,
+        shard_scope,
+        config=config,
+        reviewer_note=reviewer_note,
+        initial_reviewed_sha=prior_session.initial_head_sha if prior_session else "",
+        prior_reviewed_sha=prior_session.last_head_sha if prior_session else "",
+        task_blueprint_anchors=(
+            prior_session.task_blueprint_anchors if prior_session else None
+        ),
+        preflight=preflight,
+        static_preflight_verified=preflight_verified,
+        blueprint_changed_files=scope.changed_files,
+    )
+    allowed_rule_ids = tuple(rule.id for rule in policy.rules)
+    boundary_rule, ownership_rule = _boundary_rules(
+        config.rule_id_prefix, allowed_rule_ids
+    )
+    owned_set = set(shard.owned_files)
+    other_files = [p for p in scope.reviewable_files if p not in owned_set]
+    shard_header = (
+        f"## Parallel Shard Assignment (Shard {shard.index}/{shard.total})\n"
+        f"Assigned modules: {', '.join(shard.modules)} "
+        f"({len(shard.owned_files)} owned files out of {len(scope.reviewable_files)} reviewable branch files).\n"
+        "Audit all owned files deeply against their module boundary docs, callers, and applicable blocking policy. "
+        "Other parallel shards audit the remaining branch files and a cross-module synthesis pass merges all findings "
+        "and checks cross-shard contracts. Use `git show "
+        f"{scope.head_sha}:<path>` on shared context or cross-module files only when verifying a concrete contract "
+        "with your owned files."
+    )
+    sections = [
+        _METHODOLOGY.format(
+            boundary_rule=boundary_rule,
+            ownership_rule=ownership_rule,
+            batch_read_instructions=_BATCH_READ_INSTRUCTIONS,
+        ),
+        shard_header,
+        *shard_context.sections,
+    ]
+    if shard_context.unbound is not None:
+        sections.append(
+            _unbound_topology_guidance(
+                shard_context.unbound,
+                _policy_rule(
+                    config.rule_id_prefix,
+                    allowed_rule_ids,
+                    "test-case-quality",
+                    "the applicable test rule",
+                ),
+            )
+        )
+    applicable_rules = applicable_policy_rules(
+        policy,
+        shard_scope,
+        config,
+        shard_context.touched,
+        repo_root=repo_root,
+        revision=scope.head_sha,
+    )
+    sections.extend(_render_policy_sections(policy, applicable_rules))
+    if prior_session:
+        sections.extend(
+            _render_prior_findings_section(
+                prior_session, scope, None, reviewer_note=reviewer_note
+            )
+        )
+    elif reviewer_note.strip():
+        sections.extend(
+            ["## Developer evidence", _sanitize_reviewer_note(reviewer_note)]
+        )
+    if shard.shared_context_files:
+        shared_lines = "\n".join(f"- `{path}`" for path in shard.shared_context_files)
+        sections.append(
+            "## Shared Cross-Module Context Files (read on demand with "
+            f"`git show {scope.head_sha}:<path>`)\n" + shared_lines
+        )
+    branch_inventory = [
+        f"## Full Branch Compact File Inventory ({len(scope.reviewable_files)} reviewable files)",
+        f"Owned by this shard ({len(shard.owned_files)}): "
+        + ", ".join(f"`{path}`" for path in shard.owned_files),
+    ]
+    if other_files:
+        branch_inventory.append(
+            f"Owned by other shards ({len(other_files)}): "
+            + ", ".join(f"`{path}`" for path in other_files)
+        )
+    sections.append("\n".join(branch_inventory))
+
+    inline_max_chars = _full_inline_diff_max_chars(env)
+    if inline_max_chars > 0:
+        sections.append(
+            _render_bounded_diff_section(
+                repo_root,
+                scope.merge_base,
+                scope.head_sha,
+                title=f"Shard {shard.index}/{shard.total} owned scope",
+                max_chars=inline_max_chars,
+                paths=shard.owned_files,
+                config=config,
+            )
+        )
+    else:
+        sections.append(
+            _render_scope_manifest_section(
+                repo_root,
+                scope.merge_base,
+                scope.head_sha,
+                title=f"Shard {shard.index}/{shard.total} owned scope",
+                paths=shard.owned_files,
+                config=config,
+            )
+        )
+    sections.append(_output_contract(scope, allowed_rule_ids=allowed_rule_ids))
+    return "\n".join(sections)
+
+
+def build_shard_synthesis_prompt(
+    repo_root: Path,
+    scope: ReviewScope,
+    shards: Sequence[ReviewShard],
+    shard_outputs: Sequence[ReviewOutput],
+    *,
+    allowed_rule_ids: Sequence[str],
+    config: GuardConfig | None = None,
+    policy: Policy | None = None,
+    snapshot_context: _ReviewSnapshotContext | None = None,
+    preflight: SnapshotPreflight | None = None,
+    reviewer_note: str = "",
+) -> str:
+    """Build a bounded authoritative Reduce prompt to merge shard findings and anchor incremental continuation."""
+    if len(shards) != len(shard_outputs):
+        raise ValueError("shards and shard_outputs must have equal length")
+    config = config or load_config(repo_root, revision=scope.head_sha)
+    policy = policy or load_policy(repo_root, revision=scope.head_sha, config=config)
+    if snapshot_context is None:
+        snapshot_context = _snapshot_context(
+            repo_root,
+            scope,
+            config=config,
+            reviewer_note=reviewer_note,
+            preflight=preflight,
+        )
+    shard_records = [
+        {
+            "index": shard.index,
+            "total": shard.total,
+            "modules": list(shard.modules),
+            "owned_files_count": len(shard.owned_files),
+            "shared_context_files": list(shard.shared_context_files),
+            "verdict": output.verdict,
+            "summary": output.summary,
+            "blocking_findings": [asdict(finding) for finding in output.blocking_findings],
+        }
+        for shard, output in zip(shards, shard_outputs, strict=True)
+    ]
+    all_shared = sorted(
+        {path for shard in shards for path in shard.shared_context_files}
+    )
+    sections = [
+        "You are an independent Adversarial Architecture & Engineering Quality Synthesis Reviewer.\n"
+        "Perform a read-only static synthesis review at Git snapshot "
+        f"`{scope.head_sha}` (merge base `{scope.merge_base}`). Do not modify files, run tests/builds, "
+        "or delegate to other agents. Use `git show <target-sha>:<path>` and `git grep <pattern> <target-sha>` "
+        "for targeted verification only; never read the mutable working tree. Return only the requested JSON verdict.",
+        "## Cross-Module Synthesis & Anti-Silent-Drop Contract\n"
+        f"{len(shards)} isolated parallel shard reviewers already audited disjoint module partitions covering all "
+        f"{len(scope.reviewable_files)} reviewable branch files.\n"
+        "1. **Anti-Silent-Drop Preservation**: Retain every concrete `blocking_findings` item reported by any shard. "
+        "You may ONLY drop a shard finding if (a) it is a duplicate of another retained finding (merge into one finding "
+        "citing all affected locations), OR (b) you inspect the committed snapshot via `git show` and prove with concrete "
+        "code counterevidence that the finding is a false positive (state the exact counterevidence in `summary`). "
+        "Never silently discard a valid shard blocker.\n"
+        "2. **Cross-Shard Contract Consistency**: Audit cross-shard interfaces, shared DTO/API/RPC/schema field names "
+        "and types, single-source-of-truth ownership across shards, state-machine/lifecycle transitions spanning multiple "
+        "shards, and `.guard/config.json`/boundary-doc synchronization. Run targeted `git show` / `git diff` commands only "
+        "on cross-shard contracts or disputed findings rather than re-reading every clean file.\n"
+        "3. **High-Signal Blocking Only**: Emit only concrete hard-blocking defects (no style/naming nits or hypothetical "
+        "suggestions). Every cross-shard defect found here must be included in `blocking_findings` with `initial_full_scope`.",
+        *snapshot_context.sections,
+    ]
+    if snapshot_context.unbound is not None:
+        sections.append(
+            _unbound_topology_guidance(
+                snapshot_context.unbound,
+                _policy_rule(
+                    config.rule_id_prefix,
+                    allowed_rule_ids,
+                    "test-case-quality",
+                    "the applicable test rule",
+                ),
+            )
+        )
+    applicable_rules = applicable_policy_rules(
+        policy,
+        scope,
+        config,
+        snapshot_context.touched,
+        repo_root=repo_root,
+        revision=scope.head_sha,
+    )
+    sections.extend(_render_policy_sections(policy, applicable_rules))
+    if reviewer_note.strip():
+        sections.extend(
+            ["## Developer evidence", _sanitize_reviewer_note(reviewer_note)]
+        )
+    file_lines = "\n".join(f"- `{path}`" for path in scope.reviewable_files)
+    sections.append(
+        f"## Full Branch Reviewable Files ({len(scope.reviewable_files)} files)\n{file_lines}"
+    )
+    if all_shared:
+        sections.append(
+            "## Shared Cross-Module Contract / Foundation Files\n"
+            + "\n".join(f"- `{path}`" for path in all_shared)
+        )
+    sections.append(
+        "## Parallel Shard Review Outputs\n```json\n"
+        + json.dumps(shard_records, indent=2, ensure_ascii=False)
+        + "\n```"
+    )
     sections.append(_output_contract(scope, allowed_rule_ids=allowed_rule_ids))
     return "\n".join(sections)
 

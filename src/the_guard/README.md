@@ -62,13 +62,17 @@ import package exports or CLI. `config.VERSION` owns the version re-exported by 
   `evaluate_session_config_invalidation`), and local evidence persistence.
   `provider` owns CLI discovery, priority, read-only candidate resolution (inspecting config,
   binaries, and credentials without launching provider subprocesses or creating config directories),
+  isolated Codex home keys (including per-shard 16-hex `codex_shard_scope_key`),
   and cooldowns. `runner`
   owns process execution, stdin prompt delivery and provider stream decoding. `prompt` owns
-  snapshot-bound instructions, individual blueprint revision indexes, exact per-item budget-omission
+  snapshot-bound instructions, bounded full-diff inlining, deterministic cross-module shard
+  partitioning (`partition_review_shards`), shard/synthesis prompt construction, individual
+  blueprint revision indexes, exact per-item budget-omission
   attribution on `_PriorModuleContextUnavailable`, and directory inspection
   commands for eligible bulk deletions. `engine` composes snapshot-bound read-only planning
   (`plan_architecture_review` / `ReviewPlan`, evaluating deterministic topology and contract-drift
-  checks before exemption, receipt reuse, or provider selection) with review execution and continuation. These modules
+  checks before exemption, receipt reuse, or provider selection) with review execution, parallel
+  Map-Reduce sharded full reviews for large cross-module branches, and continuation. These modules
   do not implement product policy semantics.
 - `init`, `distill`, `hooks` and CLI modules compose those APIs for user workflows. The managed
   `pre-push` hook resolves the push worktree before clearing repository selectors such as
@@ -170,10 +174,42 @@ local or delegated auto-update triggers—and rejects `--github-pr`. Run metadat
 and the selected `model` and `effort` when set. Log retention protects the ten newest runs
 globally, including runs from deleted worktrees, and up to four runs per active worktree
 within seven days of the newest run. Other runs fill the remaining slots in the 30-run
-target. `index.jsonl` rotates at 2 MiB with a single backup.
+target. `index.jsonl` rotates at 2 MiB with a single backup. `ReviewRunLogger` appends unique
+per-run suffixes, synchronizes `index.jsonl` writes with an in-process thread lock plus
+`fcntl.flock`, atomically replaces `latest*.json`, and allows intermediate Map shard runs
+(`update_latest=False`) to leave `latest.json` / `latest-{worktree_key}.json` pointing at the
+top-level or Synthesis run.
 Isolated Codex homes remove `tmp/`, retain up to 32 sessions, and protect rollout directories
 referenced by retained sessions whose worktrees still exist on disk (carrying `codex_home_key`
 across detached-`HEAD` and branch-rename incremental resumes).
+
+For small and medium `full` reviews (up to `DEFAULT_FULL_INLINE_MAX_FILES=15` reviewable files,
+configurable via `THE_GUARD_FULL_INLINE_MAX_FILES`), `build_review_prompt` directly reuses
+`_render_bounded_diff_section` up to `DEFAULT_FULL_INLINE_DIFF_MAX_CHARS=48_000` characters
+(configurable via `THE_GUARD_FULL_INLINE_DIFF_MAX_CHARS`; `0` disables inlining and falls back to
+the pure manifest), avoiding redundant shell diff round-trips while falling back to tier-ordered
+inline previews plus batch read plans for omitted files when the diff exceeds the character budget.
+Both `_parse_numstat_entries` and `_render_bounded_diff_section` pair diff chunks with losslessly
+obtained NUL-delimited Git path identities (`--numstat -z` / `--name-only -z` with
+`-c core.quotePath=false`) and fail closed on any path/chunk mismatch so valid paths containing
+spaces or special characters always appear either completely inline or in overflow batch commands.
+For large cross-module `full` reviews (`>25` reviewable files across `>=2` module groups without
+submodule changes, configurable via `THE_GUARD_SHARD_MIN_FILES` and `THE_GUARD_MAX_SHARDS`, with
+`0` disabling sharding), `partition_review_shards` deterministically bin-packs whole modules into
+2–4 disjoint `ReviewShard` partitions (never splitting a module across shards) and identifies
+tier-0 shared contract/foundation context files. Shard prompts resolve task blueprints from the
+complete branch `scope.changed_files` (preserving non-reviewable Markdown references) while
+restricting owned diff and boundary scope to the shard. `engine` runs the Map shards concurrently in a
+`ThreadPoolExecutor` (each with a distinct 16-hex `codex_shard_scope_key` and `update_latest=False`,
+failing closed if any shard errors) and then executes one Reduce Synthesis pass on the main
+`codex_home_key` at incremental effort (`medium` by default) delivering the bounded authoritative
+snapshot context (`_ReviewSnapshotContext.sections` including root instructions, declared topology,
+owner boundaries, and binding task blueprint history) and applicable blocking policy details
+alongside shard outputs to deduplicate findings without silent drops and audit cross-shard contracts,
+storing its `session_id` in the single `ReviewSessionState` for seamless incremental Round 2
+continuation. If Synthesis fails after Map completes, `engine`
+deterministically merges and deduplicates shard `NO-GO` findings (`session_id=""`) when any shard
+found blockers, and re-raises (never returning `GO`) when all shards were `GO`.
 
 Policy meanings live in the installed rule Markdown, not duplicate Python rule dictionaries.
 Discovery reports observed structure; it never grants ownership or changes declared constraints.

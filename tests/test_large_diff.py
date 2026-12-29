@@ -979,8 +979,8 @@ class LargeDiffTests(ArchitectureReviewTestCase):
         )
         by_path_full = {m["path"]: m for m in rendered_full["modules"]}
         self.assertEqual(by_path_full["services/touched"]["role"], "Touched domain owner v2")
-        self.assertNotIn("UNRELATED_PROSE_MARKER", prompt_full)
-        self.assertNotIn("RETIRED_PROSE_MARKER", prompt_full)
+        self.assertNotIn("UNRELATED_PROSE_MARKER", topo_full_section)
+        self.assertNotIn("RETIRED_PROSE_MARKER", topo_full_section)
         self.assertEqual(
             by_path_full["services/unrelated"],
             {"path": "services/unrelated", "layer": "domain", "dependencies": ["services/upstream"]},

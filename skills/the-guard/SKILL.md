@@ -45,7 +45,18 @@ scoped receipt digests unchanged (direct Python API calls without a matching cle
 retain complete rule entries on full prompts and include scoped static constraints on incremental
 continuations). Incremental prompts enforce high-signal blocking, anti-escalation, and prior-`GO`
 anti-reopen guardrails. Full prompts prioritize owner documents within a 180,000 UTF-8 byte
-budget and use heading indexes with committed read commands for oversized documents. Findings
+budget and use heading indexes with committed read commands for oversized documents. Small and
+medium `full` reviews (`<=15` reviewable files, configurable via `THE_GUARD_FULL_INLINE_MAX_FILES`)
+inline diffs up to 48,000 chars (`THE_GUARD_FULL_INLINE_DIFF_MAX_CHARS`, `0` to disable) via
+`_render_bounded_diff_section` to avoid redundant `git diff` round-trips, spilling overflow into
+tier-ordered batch plans. Large cross-module `full` reviews (`>25` reviewable files across `>=2`
+module groups with no submodule changes; configurable via `THE_GUARD_SHARD_MIN_FILES` and
+`THE_GUARD_MAX_SHARDS`, `0` to disable) automatically run 2–4 isolated parallel Map shards (each
+with its own 16-hex `CODEX_HOME` key, fail-closed on any shard error) followed by one compact
+`medium`-effort cross-module Synthesis Reduce pass that retains all valid blockers, audits
+cross-shard contracts, and records a single `ReviewSessionState` for incremental Round 2 resume
+(if Synthesis fails, `NO-GO` shard findings merge fail-closed, while all-`GO` shards fail rather
+than bypassing cross-module verification). Findings
 use manifest rule IDs, and a `NO-GO` verdict requires a concrete blocking finding.
 
 An eligible session resumes with its existing provider. New reviews follow `priority_order`

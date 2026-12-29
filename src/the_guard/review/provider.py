@@ -187,6 +187,10 @@ def codex_isolation_scope_key(
     return hashlib.sha256(f"{session_key}:{source_key}".encode("utf-8")).hexdigest()[:16]
 
 
+def codex_shard_scope_key(base_key: str, shard_index: int) -> str:
+    return hashlib.sha256(f"{base_key}:shard:{shard_index}".encode("utf-8")).hexdigest()[:16]
+
+
 def _protected_codex_home_names(
     common_dir: Path, env: dict[str, str] | None = None
 ) -> set[str]:
@@ -331,9 +335,15 @@ def isolated_codex_home(
             gc_fd=gc_fd,
             protected_names=protected_names,
         )
+        try:
+            fcntl.flock(review_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            review_locked = True
+        except BlockingIOError:
+            review_locked = False
         fcntl.flock(gc_fd, fcntl.LOCK_UN)
-        fcntl.flock(review_fd, fcntl.LOCK_EX)
-        review_locked = True
+        if not review_locked:
+            fcntl.flock(review_fd, fcntl.LOCK_EX)
+            review_locked = True
         if not target_home.is_dir():
             raise RuntimeError("Codex isolation home was pruned while acquiring its lock")
         source_home = codex_home_dir(env)

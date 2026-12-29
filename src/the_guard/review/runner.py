@@ -723,6 +723,8 @@ def _invoke_provider(
     allowed_rule_ids: Sequence[str] | None = None,
     contract_change_causes: tuple[str, ...] = (),
     contract_change_details: tuple[str, ...] = (),
+    update_latest: bool = True,
+    run_tag: str = "",
 ) -> tuple[ReviewOutput, str, str]:
     schema_str = json.dumps(build_review_output_schema(allowed_rule_ids), separators=(",", ":"))
     child_env = _build_provider_env(env)
@@ -749,6 +751,8 @@ def _invoke_provider(
         contract_change_causes=contract_change_causes,
         contract_change_details=contract_change_details,
         env=env,
+        update_latest=update_latest,
+        run_tag=run_tag,
     )
     initial_session_id = (
         str(uuid.uuid4()) if (provider == "claude" and not resume_session_id) else ""

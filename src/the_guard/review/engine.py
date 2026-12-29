@@ -6,7 +6,8 @@ import math
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -17,7 +18,14 @@ from ..config import GuardConfig, load_config
 from ..git_helpers import clean_git_env, git_ok
 from ..policy import Policy, load_policy
 from ..topology import check_contract_drift, run_topology_guard
-from .contract import ReviewOutput, ReviewScope, SnapshotPreflight, validate_review_output
+from .contract import (
+    BlockingFinding,
+    ReviewOutput,
+    ReviewScope,
+    ReviewShard,
+    SnapshotPreflight,
+    validate_review_output,
+)
 from .documents import (
     changed_task_blueprints,
     effective_task_blueprint_paths,
@@ -32,9 +40,13 @@ from .prompt import (
     _snapshot_context,
     build_incremental_review_prompt,
     build_review_prompt,
+    build_shard_review_prompt,
+    build_shard_synthesis_prompt,
+    partition_review_shards,
 )
 from .provider import (
     codex_isolation_scope_key,
+    codex_shard_scope_key,
     record_provider_cooldown,
     record_working_provider,
     resolve_provider_model_config,
@@ -951,6 +963,171 @@ def _run_with_transient_retries(
     return invoke()
 
 
+def _merge_shard_blocking_findings(
+    shard_outputs: Sequence[ReviewOutput],
+) -> tuple[BlockingFinding, ...]:
+    seen: set[tuple[str, str, int, str]] = set()
+    merged: list[BlockingFinding] = []
+    for output in shard_outputs:
+        for finding in output.blocking_findings:
+            key = (finding.rule_id, finding.file, finding.line, finding.issue)
+            if key not in seen:
+                seen.add(key)
+                merged.append(finding)
+    return tuple(merged)
+
+
+def _run_sharded_full_review(
+    repo_root: Path,
+    *,
+    provider: str,
+    binary_path: str,
+    scope: ReviewScope,
+    shards: Sequence[ReviewShard],
+    shard_prompts: Sequence[str],
+    config: GuardConfig,
+    policy: Policy | None = None,
+    snapshot_context: _ReviewSnapshotContext | None = None,
+    preflight: SnapshotPreflight | None = None,
+    config_payload: dict[str, Any] | None,
+    env: dict[str, str],
+    full_review_reason: str,
+    attempt_codex_home_key: str,
+    prev_head_sha: str | None,
+    reviewer_note: str,
+    model: str,
+    effort: str,
+    allowed_rule_ids: tuple[str, ...],
+    contract_change_causes: tuple[str, ...],
+    contract_change_details: tuple[str, ...],
+    sleep: Callable[[float], None],
+) -> tuple[ReviewOutput, str, str]:
+    print(
+        f"[arch-review][{provider}] running {len(shards)}-shard parallel map-reduce full review "
+        f"across {len(scope.reviewable_files)} files...",
+        file=sys.stderr,
+    )
+
+    def _run_shard(
+        shard: ReviewShard, shard_prompt: str
+    ) -> tuple[ReviewOutput, str, str]:
+        shard_home_key = (
+            codex_shard_scope_key(attempt_codex_home_key, shard.index)
+            if provider == "codex" and attempt_codex_home_key
+            else None
+        )
+        return _run_with_transient_retries(
+            lambda: _invoke_provider(
+                provider,
+                binary_path,
+                shard_prompt,
+                repo_root,
+                env,
+                scope=scope,
+                mode="full",
+                full_review_reason=full_review_reason,
+                resume_session_id=None,
+                codex_home_key=shard_home_key,
+                prev_head_sha=prev_head_sha,
+                reviewer_note=reviewer_note,
+                model=model,
+                effort=effort,
+                allowed_rule_ids=allowed_rule_ids,
+                contract_change_causes=contract_change_causes,
+                contract_change_details=contract_change_details,
+                update_latest=False,
+                run_tag=f"s{shard.index}",
+            ),
+            provider=provider,
+            env=env,
+            sleep=sleep,
+        )
+
+    shard_results: dict[int, tuple[ReviewOutput, str, str]] = {}
+    first_error: Exception | None = None
+    with ThreadPoolExecutor(max_workers=len(shards)) as executor:
+        future_to_shard = {
+            executor.submit(_run_shard, shard, shard_prompt): shard
+            for shard, shard_prompt in zip(shards, shard_prompts, strict=True)
+        }
+        for future in as_completed(future_to_shard):
+            shard = future_to_shard[future]
+            try:
+                shard_results[shard.index] = future.result()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                    for pending in future_to_shard:
+                        pending.cancel()
+    if first_error is not None:
+        raise first_error
+
+    ordered_results = [shard_results[shard.index] for shard in shards]
+    shard_outputs = [result[0] for result in ordered_results]
+    synthesis_prompt = build_shard_synthesis_prompt(
+        repo_root,
+        scope,
+        shards,
+        shard_outputs,
+        allowed_rule_ids=allowed_rule_ids,
+        config=config,
+        policy=policy,
+        snapshot_context=snapshot_context,
+        preflight=preflight,
+        reviewer_note=reviewer_note,
+    )
+    synth_model, synth_effort = resolve_provider_model_config(
+        provider, config_payload, env, mode="incremental"
+    )
+    try:
+        return _run_with_transient_retries(
+            lambda: _invoke_provider(
+                provider,
+                binary_path,
+                synthesis_prompt,
+                repo_root,
+                env,
+                scope=scope,
+                mode="full",
+                full_review_reason=full_review_reason,
+                resume_session_id=None,
+                codex_home_key=attempt_codex_home_key or None,
+                prev_head_sha=prev_head_sha,
+                reviewer_note=reviewer_note,
+                model=synth_model,
+                effort=synth_effort,
+                allowed_rule_ids=allowed_rule_ids,
+                contract_change_causes=contract_change_causes,
+                contract_change_details=contract_change_details,
+                update_latest=True,
+                run_tag="synth",
+            ),
+            provider=provider,
+            env=env,
+            sleep=sleep,
+        )
+    except Exception as exc:
+        merged_findings = _merge_shard_blocking_findings(shard_outputs)
+        if not merged_findings:
+            raise
+        print(
+            f"[arch-review][{provider}] synthesis failed ({exc}); returning fail-closed "
+            f"merged NO-GO findings from {len(shards)} shards.",
+            file=sys.stderr,
+        )
+        merged_output = ReviewOutput(
+            verdict="NO-GO",
+            summary=(
+                f"Synthesis failed ({exc}); fail-closed merge retained "
+                f"{len(merged_findings)} blocking finding(s) from {len(shards)} parallel shards."
+            ),
+            blocking_findings=merged_findings,
+            reviewed_head_sha=scope.head_sha,
+        )
+        fallback_log_path = ordered_results[-1][2] if ordered_results else ""
+        return merged_output, "", fallback_log_path
+
+
 def run_architecture_review(
     repo_root: Path,
     *,
@@ -1049,6 +1226,8 @@ def run_architecture_review(
         )
 
     full_prompt_cache: str | None = None
+    shards_cache: tuple[ReviewShard, ...] | None = None
+    shard_prompts_cache: tuple[str, ...] | None = None
 
     def _get_full_prompt() -> str:
         nonlocal full_prompt_cache
@@ -1063,8 +1242,35 @@ def run_architecture_review(
                 policy=policy,
                 config=contract_config,
                 preflight=preflight,
+                env=eff_env,
             )
         return full_prompt_cache
+
+    def _get_shards_and_prompts() -> tuple[tuple[ReviewShard, ...], tuple[str, ...]]:
+        nonlocal shards_cache, shard_prompts_cache
+        if shards_cache is None:
+            shards_cache = partition_review_shards(
+                repo_root, scope, contract_config, env=eff_env
+            )
+        if shard_prompts_cache is None:
+            if len(shards_cache) >= 2:
+                shard_prompts_cache = tuple(
+                    build_shard_review_prompt(
+                        repo_root,
+                        scope,
+                        shard,
+                        prior_session=prior_session,
+                        reviewer_note=eff_note,
+                        policy=policy,
+                        config=contract_config,
+                        preflight=preflight,
+                        env=eff_env,
+                    )
+                    for shard in shards_cache
+                )
+            else:
+                shard_prompts_cache = ()
+        return shards_cache, shard_prompts_cache
 
     prev_head_sha = prior_session.last_head_sha if prior_session is not None else None
     resolved_session_id = ""
@@ -1132,7 +1338,6 @@ def run_architecture_review(
                 model, effort = resolve_provider_model_config(
                     provider, config_payload, eff_env, mode=plan.mode
                 )
-                prompt = plan.incremental_prompt if plan.mode == "incremental" else _get_full_prompt()
                 attempt_codex_home_key = ""
                 if provider == "codex":
                     if plan.mode == "incremental" and prior_session is not None:
@@ -1148,18 +1353,25 @@ def run_architecture_review(
                             repo_root, branch, eff_env
                         )
                 try:
-                    payload, resolved_session_id, log_path = _run_with_transient_retries(
-                        lambda: _invoke_provider(
-                            provider,
-                            binary_path,
-                            prompt,
+                    shards, shard_prompts = (
+                        _get_shards_and_prompts() if plan.mode == "full" else ((), ())
+                    )
+                    if plan.mode == "full" and len(shards) >= 2:
+                        payload, resolved_session_id, log_path = _run_sharded_full_review(
                             repo_root,
-                            eff_env,
+                            provider=provider,
+                            binary_path=binary_path,
                             scope=scope,
-                            mode=plan.mode,
+                            shards=shards,
+                            shard_prompts=shard_prompts,
+                            config=contract_config,
+                            policy=policy,
+                            snapshot_context=snapshot_context,
+                            preflight=preflight,
+                            config_payload=config_payload,
+                            env=eff_env,
                             full_review_reason=plan.full_review_reason,
-                            resume_session_id=plan.resume_session_id or None,
-                            codex_home_key=attempt_codex_home_key or None,
+                            attempt_codex_home_key=attempt_codex_home_key,
                             prev_head_sha=prev_head_sha,
                             reviewer_note=eff_note,
                             model=model,
@@ -1167,9 +1379,36 @@ def run_architecture_review(
                             allowed_rule_ids=allowed_rule_ids,
                             contract_change_causes=change_causes,
                             contract_change_details=change_details,
-                        ),
-                        provider=provider, env=eff_env, sleep=_sleep_fn,
-                    )
+                            sleep=_sleep_fn,
+                        )
+                    else:
+                        prompt = (
+                            plan.incremental_prompt
+                            if plan.mode == "incremental"
+                            else _get_full_prompt()
+                        )
+                        payload, resolved_session_id, log_path = _run_with_transient_retries(
+                            lambda: _invoke_provider(
+                                provider,
+                                binary_path,
+                                prompt,
+                                repo_root,
+                                eff_env,
+                                scope=scope,
+                                mode=plan.mode,
+                                full_review_reason=plan.full_review_reason,
+                                resume_session_id=plan.resume_session_id or None,
+                                codex_home_key=attempt_codex_home_key or None,
+                                prev_head_sha=prev_head_sha,
+                                reviewer_note=eff_note,
+                                model=model,
+                                effort=effort,
+                                allowed_rule_ids=allowed_rule_ids,
+                                contract_change_causes=change_causes,
+                                contract_change_details=change_details,
+                            ),
+                            provider=provider, env=eff_env, sleep=_sleep_fn,
+                        )
                 except Exception as exc:
                     persistent = _is_persistent_provider_failure(exc)
                     if plan.mode == "incremental" and not (persistent or _is_transient_provider_failure(exc)):
