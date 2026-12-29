@@ -6926,3 +6926,69 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
                 (third.mode, third_meta["full_review_reason"], third_meta["effort"]),
                 ("full", "resume_failed", "high"),
             )
+
+    def test_rebase_same_branch_patch_upstream_anchored_blueprint_edit_resumes_incrementally(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"] = {"blueprint_globs": ["docs/plans/*.md"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            (repo / "docs/plans").mkdir(parents=True, exist_ok=True)
+            (repo / "docs/plans/anchored.md").write_text(
+                "# Anchored Blueprint\nInvariant: v1\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".guard/config.json", "docs/plans/anchored.md")
+            _git(repo, "commit", "-m", "add anchored task blueprint")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            # Reference the blueprint via --note without modifying it on the branch so it is
+            # already anchored in prior_session.task_blueprint_anchors.
+            first = run_architecture_review(
+                repo, env=env, force=True, reviewer_note="Check docs/plans/anchored.md"
+            )
+            self.assertEqual((first.mode, first.verdict), ("full", "GO"))
+            prior = load_review_session(repo)
+            assert prior is not None
+            self.assertIn("docs/plans/anchored.md", prior.task_blueprint_anchors)
+
+            # Upstream edits the already-anchored blueprint; branch rebases with identical patch.
+            _git(repo, "switch", "main")
+            (repo / "docs/plans/anchored.md").write_text(
+                "# Anchored Blueprint\nInvariant: v2_UPSTREAM_ANCHORED_EDIT\n", encoding="utf-8"
+            )
+            _git(repo, "commit", "-am", "upstream edits already-anchored blueprint")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            rebased = collect_review_scope(repo)
+            self.assertEqual(rebased.patch_digest, first.patch_digest)
+            self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased, persist=False))
+
+            # Exercise both last_patch_digest == scope.patch_digest and same_branch_patch == True.
+            from the_guard.review.contract import IncrementalReviewScope
+
+            empty_delta = IncrementalReviewScope(
+                base_head_sha=prior.last_head_sha,
+                target_head_sha=rebased.head_sha,
+                changed_files=(),
+                reviewable_files=(),
+                submodule_changes=(),
+                changed_blueprints=(),
+            )
+            with mock.patch(
+                "the_guard.review.engine._collect_branch_delta", return_value=empty_delta
+            ):
+                plan = plan_architecture_review(repo, env=env)
+                self.assertEqual((plan.mode, plan.full_review_reason), ("incremental", ""))
+                second = run_architecture_review(repo, env=env)
+            self.assertEqual((second.mode, second.verdict), ("incremental", "GO"))
+            prompt_text = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertIn("## Updated Task Blueprints", prompt_text)
+            self.assertIn("v2_UPSTREAM_ANCHORED_EDIT", prompt_text)

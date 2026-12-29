@@ -681,8 +681,7 @@ def _prepare_review_execution(
         ):
             blueprint_refresh = True
         elif (
-            not same_branch_patch
-            and (same_base or _is_ancestor(repo_root, prior_session.merge_base, scope.merge_base))
+            (same_base or _is_ancestor(repo_root, prior_session.merge_base, scope.merge_base))
             and prior_session.last_head_sha
             and git_ok(
                 repo_root,

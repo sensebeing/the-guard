@@ -1294,7 +1294,6 @@ def _incremental_context_delta(
     config: GuardConfig,
     policy: Policy,
     receipt_contract_changed: bool,
-    blueprint_refresh: bool = False,
 ) -> list[str]:
     budget = _DocumentBudget()
     needs_module_context_delta = (
@@ -1790,7 +1789,6 @@ def build_incremental_review_prompt(
             config=config,
             policy=policy,
             receipt_contract_changed=receipt_contract_changed,
-            blueprint_refresh=blueprint_refresh,
         )
         if boundary_refresh and not context_delta:
             raise _PriorModuleContextUnavailable(
