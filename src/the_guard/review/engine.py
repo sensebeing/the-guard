@@ -14,11 +14,12 @@ from subprocess import CalledProcessError
 from typing import Any
 
 from ..config import GuardConfig, load_config
-from ..git_helpers import clean_git_env
+from ..git_helpers import clean_git_env, git_ok
 from ..policy import Policy, load_policy
 from ..topology import check_contract_drift, run_topology_guard
 from .contract import ReviewOutput, ReviewScope, validate_review_output
 from .documents import (
+    changed_task_blueprints,
     effective_task_blueprint_paths,
     merge_task_blueprint_anchors,
     resolve_scope_modules,
@@ -40,8 +41,10 @@ from .provider import (
     resolve_provider_order,
 )
 from .repository import (
+    _anchors_cover,
     _collect_branch_delta,
     _find_matching_prior_session,
+    _is_ancestor,
     _is_boundary_refresh_round,
     _is_unchanged_rebuttal_round,
     collect_incremental_scope,
@@ -665,6 +668,41 @@ def _prepare_review_execution(
         branch_delta = None
     inc_scope = branch_delta if (branch_delta is not None and branch_delta.has_changes) else None
     same_branch_patch = branch_delta is not None and not branch_delta.has_changes
+    blueprint_refresh = False
+    if (
+        prior_session is not None
+        and inc_scope is None
+        and not receipt_contract_changed
+        and (prior_session.last_patch_digest == scope.patch_digest or same_branch_patch)
+    ):
+        same_base = prior_session.merge_base == scope.merge_base
+        if not _anchors_cover(
+            prior_session.task_blueprint_anchors, scope.task_blueprint_anchors
+        ):
+            blueprint_refresh = True
+        elif (
+            not same_branch_patch
+            and (same_base or _is_ancestor(repo_root, prior_session.merge_base, scope.merge_base))
+            and prior_session.last_head_sha
+            and git_ok(
+                repo_root,
+                ["git", "cat-file", "-e", f"{prior_session.last_head_sha}^{{commit}}"],
+            )
+        ):
+            try:
+                blueprint_refresh = bool(
+                    changed_task_blueprints(
+                        repo_root,
+                        contract_config,
+                        prior_session.last_head_sha,
+                        scope.head_sha,
+                        prior_session.task_blueprint_anchors.keys()
+                        | scope.task_blueprint_anchors.keys(),
+                        branch_changed_paths=None if same_base else scope.changed_files,
+                    )
+                )
+            except (OSError, RuntimeError, ValueError):
+                blueprint_refresh = False
     can_incremental = prior_session is not None and (
         inc_scope is not None
         or _is_unchanged_rebuttal_round(scope, prior_session, eff_note)
@@ -672,6 +710,7 @@ def _prepare_review_execution(
             repo_root, scope, prior_session,
             receipt_contract_changed=receipt_contract_changed,
             same_branch_patch=same_branch_patch,
+            blueprint_refresh=blueprint_refresh,
         )
     )
     force_bypassed_evidence = False
@@ -722,6 +761,7 @@ def _prepare_review_execution(
                 snapshot_context=snapshot_context,
                 receipt_contract_changed=receipt_contract_changed,
                 same_branch_patch=same_branch_patch,
+                blueprint_refresh=blueprint_refresh,
                 reviewer_note=eff_note,
                 policy=policy,
                 config=contract_config,
@@ -1085,9 +1125,6 @@ def run_architecture_review(
         chosen_provider = ""
         forced_provider = prepared.forced_provider
         for provider, binary_path in candidates:
-            model, effort = resolve_provider_model_config(
-                provider, config_payload, eff_env
-            )
             plan_inputs = {
                 "force": force,
                 "stored_session": stored_session,
@@ -1097,6 +1134,9 @@ def run_architecture_review(
             }
             for resume_failed in (False, True):
                 plan = _provider_review_plan(**plan_inputs, resume_failed=resume_failed)
+                model, effort = resolve_provider_model_config(
+                    provider, config_payload, eff_env, mode=plan.mode
+                )
                 prompt = plan.incremental_prompt if plan.mode == "incremental" else _get_full_prompt()
                 attempt_codex_home_key = ""
                 if provider == "codex":

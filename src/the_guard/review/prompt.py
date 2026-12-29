@@ -721,6 +721,63 @@ def _project_topology_module(
     return {key: declaration[key] for key in allowed if key in declaration}
 
 
+def _rule_scopes(entries: Collection[Mapping[str, Any]]) -> list[str]:
+    return sorted({
+        prefix
+        for rule in entries
+        for prefix in rule.get("scope_prefixes", ())
+        if isinstance(prefix, str) and prefix
+    })
+
+
+def _project_topology_for_prompt(topology: Mapping[str, Any]) -> dict[str, Any]:
+    """Fold preflight-enforced static rule arrays into compact summaries for LLM prompts."""
+    projected = dict(topology)
+    retired_entries = list(_rule_entries(projected, "retired_tables"))
+    if retired_entries:
+        retired_tables = {
+            table
+            for rule in retired_entries
+            for table in rule.get("tables", ())
+            if isinstance(table, str) and table
+        }
+        projected["retired_tables"] = {
+            "enforced_statically": True,
+            "entry_count": len(retired_entries),
+            "table_count": len(retired_tables),
+            "scopes": _rule_scopes(retired_entries),
+            "note": (
+                "Enforced fail-closed by preflight static topology guard; "
+                "inspect .guard/config.json only if auditing schema/table migrations or config edits."
+            ),
+        }
+    pattern_entries = list(_rule_entries(projected, "forbidden_patterns"))
+    if pattern_entries:
+        projected["forbidden_patterns"] = {
+            "enforced_statically": True,
+            "rule_count": len(pattern_entries),
+            "scopes": _rule_scopes(pattern_entries),
+            "note": (
+                "Enforced fail-closed by preflight static topology guard; "
+                "inspect .guard/config.json only if auditing pattern/config edits."
+            ),
+        }
+    owner_entries = list(_rule_entries(projected, "exclusive_sql_owners"))
+    if owner_entries:
+        owner_tables = sorted({
+            table
+            for rule in owner_entries
+            if isinstance(table := rule.get("table"), str) and table
+        })
+        projected["exclusive_sql_owners"] = {
+            "enforced_statically": True,
+            "table_count": len(owner_tables),
+            "tables": owner_tables,
+            "note": "Enforced fail-closed by preflight static topology guard.",
+        }
+    return projected
+
+
 def _render_declared_topology(topology: Mapping[str, Any]) -> str:
     """Render declared topology as valid, readable JSON with compact single-line entries."""
     if not topology:
@@ -798,7 +855,8 @@ class _ReviewSnapshotContext:
             )
         sections = [
             f"Project: {self.project_title}", topology_heading,
-            _render_declared_topology(self.topology), *budget.render(),
+            _render_declared_topology(_project_topology_for_prompt(self.topology)),
+            *budget.render(),
         ]
         if self.pointer_boundary_docs:
             pointers = ", ".join(f"`{path}`" for path in self.pointer_boundary_docs)
@@ -1236,6 +1294,7 @@ def _incremental_context_delta(
     config: GuardConfig,
     policy: Policy,
     receipt_contract_changed: bool,
+    blueprint_refresh: bool = False,
 ) -> list[str]:
     budget = _DocumentBudget()
     needs_module_context_delta = (
@@ -1642,18 +1701,23 @@ def build_incremental_review_prompt(
     snapshot_context: _ReviewSnapshotContext | None = None,
     receipt_contract_changed: bool = True,
     same_branch_patch: bool = False,
+    blueprint_refresh: bool = False,
     reviewer_note: str = "",
     policy: Policy | None = None,
     config: GuardConfig | None = None,
 ) -> str:
-    boundary_refresh = inc_scope is None and _is_boundary_refresh_round(
-        repo_root, scope, session,
-        receipt_contract_changed=receipt_contract_changed,
-        same_branch_patch=same_branch_patch,
+    unchanged_rebuttal = _is_unchanged_rebuttal_round(scope, session, reviewer_note)
+    boundary_refresh = (
+        inc_scope is None
+        and not unchanged_rebuttal
+        and _is_boundary_refresh_round(
+            repo_root, scope, session,
+            receipt_contract_changed=receipt_contract_changed,
+            same_branch_patch=same_branch_patch,
+            blueprint_refresh=blueprint_refresh,
+        )
     )
-    if inc_scope is None and not boundary_refresh and not _is_unchanged_rebuttal_round(
-        scope, session, reviewer_note
-    ):
+    if inc_scope is None and not boundary_refresh and not unchanged_rebuttal:
         raise ValueError(
             "Incremental review requires a verified delta or unchanged-HEAD rebuttal or boundary refresh"
         )
@@ -1726,6 +1790,7 @@ def build_incremental_review_prompt(
             config=config,
             policy=policy,
             receipt_contract_changed=receipt_contract_changed,
+            blueprint_refresh=blueprint_refresh,
         )
         if boundary_refresh and not context_delta:
             raise _PriorModuleContextUnavailable(

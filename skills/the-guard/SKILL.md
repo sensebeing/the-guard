@@ -33,10 +33,14 @@ by merge-base delta so unrelated upstream module or scoped-rule edits do not tri
 branch deltas carry forward `GO` receipts directly. Optional `review.rule_scope_globs` plus
 fail-closed built-in `frontend` and `skill` matchers exclude out-of-scope policy rules from
 digests and full prompts. A same-patch rebase with updated touched-module boundary documents,
-`boundary_docs` declarations, touched module `role` prose, or strictly upstream applicable
-policy rule details can resume with the inspectable delta (failing closed to a full review on
->8,000-char rule diffs, budget overflow, or branch-authored rule edits) and requires a fresh
-receipt. Incremental prompts enforce high-signal blocking, anti-escalation, and prior-`GO`
+`boundary_docs` declarations, touched module `role` prose, strictly upstream applicable
+policy rule details, or drifted/updated task blueprints — as well as same-`HEAD` contract
+refreshes — can resume with the inspectable delta (failing closed to a full review on
+>8,000-char rule diffs, budget overflow, missing inspectable delta, or branch-authored rule edits)
+and requires a fresh receipt. In rendered LLM prompts, non-empty preflight-enforced static rule
+arrays (`retired_tables`, `forbidden_patterns`, `exclusive_sql_owners`) are folded into compact
+statically-enforced summaries while keeping `modules` projections and `v3` scoped receipt digests
+unchanged. Incremental prompts enforce high-signal blocking, anti-escalation, and prior-`GO`
 anti-reopen guardrails. Full prompts prioritize owner documents within a 180,000 UTF-8 byte
 budget and use heading indexes with committed read commands for oversized documents. Findings
 use manifest rule IDs, and a `NO-GO` verdict requires a concrete blocking finding.
@@ -45,7 +49,9 @@ An eligible session resumes with its existing provider. New reviews follow `prio
 (default `codex > agy > claude`). Transient failures retry with bounded backoff. Persistent failures
 defer providers using `provider_cooldowns` for 15 minutes by default, or until `guard probe --reprobe`
 clears them. `--provider` and `THE_GUARD_REVIEW_PROVIDER` set the first choice for one invocation
-and leave the provider configuration untouched. All providers default to `high` effort. Agy reads
+and leave the provider configuration untouched. Full reviews default to `high` effort; incremental reviews default to `medium` effort and respect
+`THE_GUARD_INCREMENTAL_EFFORT` > `THE_GUARD_REVIEW_EFFORT` > `provider_models.<provider>.incremental_effort`
+(preserving an explicit `effort: "low"` and automatically restoring full-mode effort if resume fails). Agy reads
 prompts as `stream-json` on stdin. Snapshot Git reads run with
 `-c core.fsmonitor=false`, so a wedged or cross-version worktree fsmonitor daemon cannot stall
 them. Each run's `.meta.json` and `index.jsonl` record `prompt_bytes` and the selected `model`
