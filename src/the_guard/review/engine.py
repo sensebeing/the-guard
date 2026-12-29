@@ -987,6 +987,8 @@ def _run_sharded_full_review(
     shard_prompts: Sequence[str],
     config: GuardConfig,
     policy: Policy | None = None,
+    snapshot_context: _ReviewSnapshotContext | None = None,
+    preflight: SnapshotPreflight | None = None,
     config_payload: dict[str, Any] | None,
     env: dict[str, str],
     full_review_reason: str,
@@ -1070,6 +1072,8 @@ def _run_sharded_full_review(
         allowed_rule_ids=allowed_rule_ids,
         config=config,
         policy=policy,
+        snapshot_context=snapshot_context,
+        preflight=preflight,
         reviewer_note=reviewer_note,
     )
     synth_model, synth_effort = resolve_provider_model_config(
@@ -1362,6 +1366,8 @@ def run_architecture_review(
                             shard_prompts=shard_prompts,
                             config=contract_config,
                             policy=policy,
+                            snapshot_context=snapshot_context,
+                            preflight=preflight,
                             config_payload=config_payload,
                             env=eff_env,
                             full_review_reason=plan.full_review_reason,

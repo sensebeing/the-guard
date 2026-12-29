@@ -20,6 +20,7 @@ from the_guard.review.contract import (
 )
 from the_guard.review.engine import run_architecture_review
 from the_guard.review.prompt import (
+    _render_bounded_diff_section,
     build_review_prompt,
     build_shard_review_prompt,
     build_shard_synthesis_prompt,
@@ -607,8 +608,11 @@ class ShardedInlineReviewTests(ArchitectureReviewTestCase):
             self.assertEqual(synth_calls[0]["effort"], "medium")
             self.assertIn("Anti-Silent-Drop", synth_calls[0]["prompt"])
             self.assertIn("Cross-Shard Contract Consistency", synth_calls[0]["prompt"])
-            self.assertIn("## Blocking Policy Rule Manifest", synth_calls[0]["prompt"])
-            self.assertIn("- `guard.single-source-of-truth` [backend]: One canonical owner.", synth_calls[0]["prompt"])
+            self.assertIn("## Declared topology", synth_calls[0]["prompt"])
+            self.assertIn("## Root architecture & agent instructions: AGENTS.md", synth_calls[0]["prompt"])
+            self.assertIn("UNIQUE_BOUNDARY_MARKER_services_alpha", synth_calls[0]["prompt"])
+            self.assertIn("## Blocking policy (authoritative manifest and rule details)", synth_calls[0]["prompt"])
+            self.assertIn("Every business rule has a single executable owner.", synth_calls[0]["prompt"])
             self.assertIn("Split owner across shards", synth_calls[0]["prompt"])
 
             main_key = synth_calls[0]["codex_home_key"]
@@ -742,8 +746,148 @@ class ShardedInlineReviewTests(ArchitectureReviewTestCase):
             )
             self.assertIn("Anti-Silent-Drop", synth)
             self.assertIn("Cross-Shard Contract Consistency", synth)
-            self.assertIn("## Blocking Policy Rule Manifest", synth)
-            self.assertIn("- `guard.single-source-of-truth` [backend]: One canonical owner.", synth)
+            self.assertIn("## Declared topology", synth)
+            self.assertIn("## Root architecture & agent instructions: AGENTS.md", synth)
+            self.assertIn("## Blocking policy (authoritative manifest and rule details)", synth)
+            self.assertIn("Every business rule has a single executable owner.", synth)
             self.assertIn("s1 ok", synth)
             self.assertIn("s2 ok", synth)
             self.assertEqual(shards, ())
+
+    # Regression for Codex Finding 1 & 2: non-reviewable branch Markdown referencing an
+    # unchanged Anchor 0 blueprint must be delivered to both shard prompts and synthesis,
+    # matching persisted ReviewSessionState / GO receipt task_blueprint_anchors.
+    def test_sharded_review_delivers_non_reviewable_markdown_blueprint_anchors_to_shards_and_synthesis(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _setup_multi_module_repo(
+                self,
+                Path(td),
+                module_file_counts={
+                    "services/alpha": 14,
+                    "services/beta": 14,
+                },
+                include_foundation_deps=False,
+            )
+            # Reset to origin/main to configure blueprint_globs and commit Anchor 0 at merge base
+            _git(repo, "reset", "--hard", "origin/main")
+            cfg = json.loads((repo / ".guard/config.json").read_text(encoding="utf-8"))
+            cfg["review"] = {"blueprint_globs": ["docs/plans/*.md"]}
+            (repo / ".guard/config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            (repo / "docs/plans").mkdir(parents=True, exist_ok=True)
+            (repo / "docs/plans/anchor0.md").write_text(
+                "# Immutable Anchor 0\nANCHOR0_INVARIANT_MARKER_42\n", encoding="utf-8"
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "add blueprint_globs and Anchor 0")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+
+            # Branch touches 28 code files across 2 modules PLUS a non-reviewable ordinary Markdown note
+            # referencing docs/plans/anchor0.md.
+            for mod in ("services/alpha", "services/beta"):
+                for idx in range(14):
+                    (repo / mod / f"file_{idx:02d}.py").write_text(
+                        f"MOD = {mod!r}\nVAL = {idx}\n", encoding="utf-8"
+                    )
+            (repo / "notes").mkdir(exist_ok=True)
+            (repo / "notes/context.md").write_text(
+                "Implemented according to docs/plans/anchor0.md\n", encoding="utf-8"
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "code across 2 modules plus note referencing anchor0")
+
+            scope = collect_review_scope(repo)
+            self.assertNotIn("notes/context.md", scope.reviewable_files)
+            self.assertIn("notes/context.md", scope.changed_files)
+
+            captured: dict[str, str] = {}
+            lock = threading.Lock()
+
+            def fake_invoke(provider, binary_path, prompt, repo_root, env, **kwargs):
+                tag = kwargs.get("run_tag", "")
+                with lock:
+                    captured[tag] = prompt
+                return (
+                    ReviewOutput("GO", f"{tag} ok", (), scope.head_sha),
+                    f"sess-{tag}",
+                    f"/tmp/{tag}.jsonl",
+                )
+
+            with (
+                mock.patch(
+                    "the_guard.review.engine.resolve_provider_order",
+                    return_value=([("codex", "/usr/bin/codex")], {}),
+                ),
+                mock.patch("the_guard.review.engine._invoke_provider", side_effect=fake_invoke),
+                mock.patch("the_guard.review.engine.record_working_provider"),
+                mock.patch("the_guard.review.engine.record_provider_cooldown"),
+            ):
+                result = run_architecture_review(repo, _sleep_fn=lambda _: None)
+
+            self.assertEqual(result.verdict, "GO")
+            self.assertIn("s1", captured)
+            self.assertIn("s2", captured)
+            self.assertIn("synth", captured)
+            # Every shard AND synthesis must have received Anchor 0 evidence
+            for tag in ("s1", "s2", "synth"):
+                self.assertIn("ANCHOR0_INVARIANT_MARKER_42", captured[tag], f"Missing Anchor 0 in {tag}")
+            # Synthesis must have authoritative context for incremental continuation
+            self.assertIn("## Declared topology", captured["synth"])
+            self.assertIn("## Blocking policy (authoritative manifest and rule details)", captured["synth"])
+            self.assertIn("UNIQUE_BOUNDARY_MARKER_services_alpha", captured["synth"])
+            self.assertIn("UNIQUE_BOUNDARY_MARKER_services_beta", captured["synth"])
+
+            receipt = load_valid_receipt(repo, scope.patch_digest)
+            self.assertIsNotNone(receipt)
+            assert receipt is not None
+            self.assertEqual(receipt["task_blueprint_anchors"], {"docs/plans/anchor0.md": [base_sha]})
+
+    # Regression for Codex Finding 3: valid paths containing spaces / " b/" / Unicode must
+    # never corrupt overflow batch_paths or falsely claim all files were inlined.
+    def test_bounded_diff_overflow_preserves_paths_with_spaces_and_fails_closed_on_mismatch(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._init_repo(Path(td))
+            spaced_path = "src/a b/owner.py"
+            tricky_spaced_path = "src/dir b/other owner.py"
+            (repo / spaced_path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / tricky_spaced_path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / spaced_path).write_text(
+                "def spaced_owner():\n" + "    value = 'SPACED_BODY_LINE'\n" * 30,
+                encoding="utf-8",
+            )
+            (repo / tricky_spaced_path).write_text(
+                "def other_owner():\n" + "    value = 'TRICKY_BODY_LINE'\n" * 30,
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "add files with spaces and b-slash segments")
+            scope = collect_review_scope(repo)
+            self.assertEqual(set(scope.reviewable_files), {spaced_path, tricky_spaced_path})
+
+            # Force overflow in full-mode prompt
+            prompt = build_review_prompt(
+                repo, scope, env={"THE_GUARD_FULL_INLINE_DIFF_MAX_CHARS": "250"}
+            )
+            self.assertIn("Files omitted from inline preview (must read):", prompt)
+            self.assertIn(f"- `{spaced_path}`", prompt)
+            self.assertIn(f"- `{tricky_spaced_path}`", prompt)
+            self.assertNotIn("owner.py b/src/a b/owner.py", prompt)
+            self.assertNotIn("All changed files are inlined in full below", prompt)
+            self.assertIn("Batch 1/1", prompt)
+            self.assertIn(f"':(literal){spaced_path}'", prompt)
+            self.assertIn(f"':(literal){tricky_spaced_path}'", prompt)
+
+            # Fail closed when paths contains an entry absent from the Git diff
+            with self.assertRaisesRegex(RuntimeError, "Bounded diff path mismatch"):
+                _render_bounded_diff_section(
+                    repo,
+                    scope.merge_base,
+                    scope.head_sha,
+                    title="Full branch scope",
+                    max_chars=100,
+                    paths=(*scope.reviewable_files, "src/a b/nonexistent.py"),
+                )

@@ -189,16 +189,25 @@ configurable via `THE_GUARD_FULL_INLINE_MAX_FILES`), `build_review_prompt` direc
 (configurable via `THE_GUARD_FULL_INLINE_DIFF_MAX_CHARS`; `0` disables inlining and falls back to
 the pure manifest), avoiding redundant shell diff round-trips while falling back to tier-ordered
 inline previews plus batch read plans for omitted files when the diff exceeds the character budget.
+Both `_parse_numstat_entries` and `_render_bounded_diff_section` pair diff chunks with losslessly
+obtained NUL-delimited Git path identities (`--numstat -z` / `--name-only -z` with
+`-c core.quotePath=false`) and fail closed on any path/chunk mismatch so valid paths containing
+spaces or special characters always appear either completely inline or in overflow batch commands.
 For large cross-module `full` reviews (`>25` reviewable files across `>=2` module groups without
 submodule changes, configurable via `THE_GUARD_SHARD_MIN_FILES` and `THE_GUARD_MAX_SHARDS`, with
 `0` disabling sharding), `partition_review_shards` deterministically bin-packs whole modules into
 2–4 disjoint `ReviewShard` partitions (never splitting a module across shards) and identifies
-tier-0 shared contract/foundation context files. `engine` runs the Map shards concurrently in a
+tier-0 shared contract/foundation context files. Shard prompts resolve task blueprints from the
+complete branch `scope.changed_files` (preserving non-reviewable Markdown references) while
+restricting owned diff and boundary scope to the shard. `engine` runs the Map shards concurrently in a
 `ThreadPoolExecutor` (each with a distinct 16-hex `codex_shard_scope_key` and `update_latest=False`,
-failing closed if any shard errors) and then executes one compact Reduce Synthesis pass on the main
-`codex_home_key` at incremental effort (`medium` by default) to deduplicate findings without silent
-drops and audit cross-shard contracts, storing its `session_id` in the single `ReviewSessionState`
-for seamless incremental Round 2 continuation. If Synthesis fails after Map completes, `engine`
+failing closed if any shard errors) and then executes one Reduce Synthesis pass on the main
+`codex_home_key` at incremental effort (`medium` by default) delivering the bounded authoritative
+snapshot context (`_ReviewSnapshotContext.sections` including root instructions, declared topology,
+owner boundaries, and binding task blueprint history) and applicable blocking policy details
+alongside shard outputs to deduplicate findings without silent drops and audit cross-shard contracts,
+storing its `session_id` in the single `ReviewSessionState` for seamless incremental Round 2
+continuation. If Synthesis fails after Map completes, `engine`
 deterministically merges and deduplicates shard `NO-GO` findings (`session_id=""`) when any shard
 found blockers, and re-raises (never returning `GO`) when all shards were `GO`.
 

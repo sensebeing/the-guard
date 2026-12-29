@@ -213,6 +213,7 @@ def _parse_numstat_entries(
         repo_root,
         "diff",
         "--numstat",
+        "-z",
         "--no-renames",
         f"{base_sha}..{head_sha}",
         *pathspecs,
@@ -230,8 +231,10 @@ def _parse_numstat_entries(
         )
     )
     entries = []
-    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
-        parts = line.split("\t", 2)
+    for record in proc.stdout.split(b"\0"):
+        if not record:
+            continue
+        parts = record.decode("utf-8", errors="replace").split("\t", 2)
         if len(parts) == 3:
             added, deleted, path = parts
             if selected and path not in selected:
@@ -441,6 +444,29 @@ def _max_shards(env: Mapping[str, str] | None = None) -> int:
     return max(2, min(8, value))
 
 
+def _git_c_quote_path(path: str) -> str:
+    escaped = (
+        path.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\a", "\\a")
+        .replace("\b", "\\b")
+        .replace("\f", "\\f")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace("\v", "\\v")
+    )
+    return f'"{escaped}"'
+
+
+def _git_diff_header_matches(header_line: str, path: str) -> bool:
+    return (
+        header_line == f"diff --git a/{path} b/{path}"
+        or header_line
+        == f"diff --git {_git_c_quote_path(f'a/{path}')} {_git_c_quote_path(f'b/{path}')}"
+    )
+
+
 def _render_bounded_diff_section(
     repo_root: Path,
     base_sha: str,
@@ -451,13 +477,16 @@ def _render_bounded_diff_section(
     paths: Sequence[str] = (),
     config: GuardConfig | None = None,
 ) -> str:
+    pathspecs = _literal_pathspecs(paths)
     diff = _git(
         repo_root,
+        "-c",
+        "core.quotePath=false",
         "diff",
         "--unified=5",
         "--no-renames",
         f"{base_sha}..{head_sha}",
-        *_literal_pathspecs(paths),
+        *pathspecs,
     ).stdout.decode("utf-8", errors="replace")
     if len(diff) <= max_chars:
         if paths:
@@ -469,6 +498,25 @@ def _render_bounded_diff_section(
         else:
             header = f"\n## {title}"
         return f"{header}\n```diff\n{diff}\n```"
+    ordered_raw = _git(
+        repo_root,
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        f"{base_sha}..{head_sha}",
+        *pathspecs,
+    ).stdout
+    ordered_paths = [
+        raw.decode("utf-8", errors="replace")
+        for raw in ordered_raw.split(b"\0")
+        if raw
+    ]
+    selected = set(paths)
+    if selected and set(ordered_paths) != selected:
+        raise RuntimeError(
+            "Bounded diff path mismatch; cannot produce a complete read plan"
+        )
     config = config or load_config(repo_root, revision=head_sha)
     contract_paths = resolved_contract_paths(repo_root, config, head_sha)
     contract_paths.update(
@@ -477,24 +525,43 @@ def _render_bounded_diff_section(
         )
     )
     chunks = [c for c in re.split(r"(?m)^(?=diff --git )", diff) if c.strip()]
+    if len(chunks) != len(ordered_paths):
+        raise RuntimeError(
+            "Bounded diff chunk count mismatch; cannot produce a complete read plan"
+        )
+    paired_chunks: list[tuple[str, str]] = []
+    for path, chunk in zip(ordered_paths, chunks, strict=True):
+        first_line = chunk.splitlines()[0] if chunk else ""
+        if not _git_diff_header_matches(first_line, path):
+            raise RuntimeError(
+                f"Bounded diff chunk header mismatch for {path!r}; cannot produce a complete read plan"
+            )
+        paired_chunks.append((path, chunk))
 
-    def target(chunk: str) -> str:
-        match = re.match(r'^diff --git "?a/.*?"? "?b/(.*?)"?$', chunk.splitlines()[0])
-        return match.group(1) if match else chunk.splitlines()[0]
-
-    chunks.sort(
-        key=lambda c: _classify_file_tier(
-            target(c), config, contract_paths=contract_paths
+    paired_chunks.sort(
+        key=lambda item: _classify_file_tier(
+            item[0], config, contract_paths=contract_paths
         )
     )
-    kept, omitted = [], []
+    kept: list[str] = []
+    kept_paths: list[str] = []
+    omitted: list[str] = []
     used = 0
-    for chunk in chunks:
+    for path, chunk in paired_chunks:
         if not omitted and used + len(chunk) <= max_chars:
             kept.append(chunk)
+            kept_paths.append(path)
             used += len(chunk)
         else:
-            omitted.append(target(chunk))
+            omitted.append(path)
+    expected_set = set(ordered_paths)
+    if (
+        not set(kept_paths).isdisjoint(omitted)
+        or (set(kept_paths) | set(omitted)) != expected_set
+    ):
+        raise RuntimeError(
+            "Bounded diff partition mismatch; cannot produce a complete read plan"
+        )
     prod_count = sum(
         _classify_file_tier(path, config, contract_paths=contract_paths) < 2
         for path in omitted
@@ -1036,6 +1103,7 @@ def _snapshot_context(
     task_blueprint_anchors: Mapping[str, str | tuple[str, ...]] | None = None,
     preflight: SnapshotPreflight | None = None,
     static_preflight_verified: bool | None = None,
+    blueprint_changed_files: Collection[str] | None = None,
 ) -> _ReviewSnapshotContext:
     config = config or load_config(repo_root, revision=scope.head_sha)
     declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
@@ -1154,7 +1222,7 @@ def _snapshot_context(
     )
     selection = resolve_task_design_blueprints(
         repo_root,
-        scope.changed_files,
+        scope.changed_files if blueprint_changed_files is None else blueprint_changed_files,
         base_sha=scope.merge_base,
         head_sha=scope.head_sha,
         config=config,
@@ -1546,6 +1614,7 @@ def build_shard_review_prompt(
         ),
         preflight=preflight,
         static_preflight_verified=preflight_verified,
+        blueprint_changed_files=scope.changed_files,
     )
     allowed_rule_ids = tuple(rule.id for rule in policy.rules)
     boundary_rule, ownership_rule = _boundary_rules(
@@ -1658,11 +1727,23 @@ def build_shard_synthesis_prompt(
     allowed_rule_ids: Sequence[str],
     config: GuardConfig | None = None,
     policy: Policy | None = None,
+    snapshot_context: _ReviewSnapshotContext | None = None,
+    preflight: SnapshotPreflight | None = None,
     reviewer_note: str = "",
 ) -> str:
-    """Build a compact Reduce prompt to merge shard findings and verify cross-shard contracts."""
+    """Build a bounded authoritative Reduce prompt to merge shard findings and anchor incremental continuation."""
     if len(shards) != len(shard_outputs):
         raise ValueError("shards and shard_outputs must have equal length")
+    config = config or load_config(repo_root, revision=scope.head_sha)
+    policy = policy or load_policy(repo_root, revision=scope.head_sha, config=config)
+    if snapshot_context is None:
+        snapshot_context = _snapshot_context(
+            repo_root,
+            scope,
+            config=config,
+            reviewer_note=reviewer_note,
+            preflight=preflight,
+        )
     shard_records = [
         {
             "index": shard.index,
@@ -1699,38 +1780,33 @@ def build_shard_synthesis_prompt(
         "on cross-shard contracts or disputed findings rather than re-reading every clean file.\n"
         "3. **High-Signal Blocking Only**: Emit only concrete hard-blocking defects (no style/naming nits or hypothetical "
         "suggestions). Every cross-shard defect found here must be included in `blocking_findings` with `initial_full_scope`.",
+        *snapshot_context.sections,
     ]
-    if policy is not None:
-        allowed_set = set(allowed_rule_ids)
-        manifest_lines = [
-            f"- `{rule.id}` [{', '.join(rule.scope)}]: {rule.summary}"
-            for rule in policy.rules
-            if not allowed_set or rule.id in allowed_set
-        ]
-        if manifest_lines:
-            sections.append(
-                "## Blocking Policy Rule Manifest\n" + "\n".join(manifest_lines)
+    if snapshot_context.unbound is not None:
+        sections.append(
+            _unbound_topology_guidance(
+                snapshot_context.unbound,
+                _policy_rule(
+                    config.rule_id_prefix,
+                    allowed_rule_ids,
+                    "test-case-quality",
+                    "the applicable test rule",
+                ),
             )
+        )
+    applicable_rules = applicable_policy_rules(
+        policy,
+        scope,
+        config,
+        snapshot_context.touched,
+        repo_root=repo_root,
+        revision=scope.head_sha,
+    )
+    sections.extend(_render_policy_sections(policy, applicable_rules))
     if reviewer_note.strip():
         sections.extend(
             ["## Developer evidence", _sanitize_reviewer_note(reviewer_note)]
         )
-    if config is not None and config.topology.get("modules"):
-        compact_modules = [
-            {
-                key: mod[key]
-                for key in ("path", "layer", "dependencies", "retired")
-                if key in mod
-            }
-            for mod in config.topology.get("modules", ())
-            if isinstance(mod, dict) and "path" in mod
-        ]
-        if compact_modules:
-            sections.append(
-                "## Declared Module Topology Summary\n```json\n"
-                + json.dumps(compact_modules, separators=(",", ":"), ensure_ascii=False)
-                + "\n```"
-            )
     file_lines = "\n".join(f"- `{path}`" for path in scope.reviewable_files)
     sections.append(
         f"## Full Branch Reviewable Files ({len(scope.reviewable_files)} files)\n{file_lines}"
