@@ -6992,3 +6992,82 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             prompt_text = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
             self.assertIn("## Updated Task Blueprints", prompt_text)
             self.assertIn("v2_UPSTREAM_ANCHORED_EDIT", prompt_text)
+
+    def test_cli_compacted_session_restores_static_constraints_on_direct_api_incremental_resume(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["forbidden_patterns"] = [
+                {
+                    "scope_prefixes": ["services/a"],
+                    "literal_or_regex": "UNCHECKED_API_FORBIDDEN_EXPR",
+                    "literal": True,
+                }
+            ]
+            cfg["topology"]["exclusive_sql_owners"] = [
+                {
+                    "table": "jobs_table",
+                    "owners": ["services/b/main.py"],
+                    "scope_prefixes": ["services/a"],
+                }
+            ]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "add scoped static rules for services/a")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            # Round 1: verified preflight (CLI path) folds static rules in full prompt.
+            preflight1 = evaluate_snapshot_preflight(repo)
+            self.assertEqual(preflight1.static_findings, ())
+            first = run_architecture_review(
+                repo,
+                scope=preflight1.scope,
+                config=preflight1.config,
+                policy=preflight1.policy,
+                preflight=preflight1,
+                force=True,
+                env=env,
+            )
+            self.assertEqual((first.mode, first.verdict), ("full", "GO"))
+            first_prompt = Path(first.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertIn('"enforced_statically": true', first_prompt)
+            self.assertNotIn("UNCHECKED_API_FORBIDDEN_EXPR", first_prompt)
+            self.assertNotIn("services/b/main.py", first_prompt)
+
+            # Round 2: new commit in services/a reviewed via direct Python API WITHOUT preflight.
+            # Incremental continuation must explicitly supply the scoped static constraints.
+            (repo / "services/a/main.py").write_text("value = 99\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "round 2 change without preflight")
+            second = run_architecture_review(repo, env=env)
+            self.assertEqual((second.mode, second.verdict), ("incremental", "GO"))
+            second_prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertIn(
+                "## Scoped Static Topology Constraints (preflight not verified for this revision)",
+                second_prompt,
+            )
+            self.assertIn("UNCHECKED_API_FORBIDDEN_EXPR", second_prompt)
+            self.assertIn("services/b/main.py", second_prompt)
+
+            # Round 3: new commit reviewed WITH a clean SnapshotPreflight omits the extra section.
+            (repo / "services/a/main.py").write_text("value = 100\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "round 3 change with clean preflight")
+            preflight3 = evaluate_snapshot_preflight(repo)
+            self.assertEqual(preflight3.static_findings, ())
+            third = run_architecture_review(
+                repo,
+                scope=preflight3.scope,
+                config=preflight3.config,
+                policy=preflight3.policy,
+                preflight=preflight3,
+                env=env,
+            )
+            self.assertEqual((third.mode, third.verdict), ("incremental", "GO"))
+            third_prompt = Path(third.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertNotIn("Scoped Static Topology Constraints", third_prompt)
+            self.assertNotIn("UNCHECKED_API_FORBIDDEN_EXPR", third_prompt)

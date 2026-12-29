@@ -707,6 +707,11 @@ class _SnapshotDocument:
 
 _NEIGHBOUR_MODULE_KEYS = ("path", "layer", "dependencies", "retired", "role")
 _UNRELATED_MODULE_KEYS = ("path", "layer", "dependencies", "retired")
+_PREFLIGHT_STATIC_RULE_KEYS = (
+    "retired_tables",
+    "forbidden_patterns",
+    "exclusive_sql_owners",
+)
 
 
 def _project_topology_module(
@@ -1718,6 +1723,7 @@ def build_incremental_review_prompt(
     reviewer_note: str = "",
     policy: Policy | None = None,
     config: GuardConfig | None = None,
+    preflight: SnapshotPreflight | None = None,
 ) -> str:
     unchanged_rebuttal = _is_unchanged_rebuttal_round(scope, session, reviewer_note)
     boundary_refresh = (
@@ -1797,6 +1803,7 @@ def build_incremental_review_prompt(
             initial_reviewed_sha=session.initial_head_sha,
             prior_reviewed_sha=session.last_head_sha,
             task_blueprint_anchors=session.task_blueprint_anchors,
+            preflight=preflight,
         )
         context_delta = _incremental_context_delta(
             snapshot_context, session, inc_scope,
@@ -1809,6 +1816,19 @@ def build_incremental_review_prompt(
                 "No inspectable boundary or blueprint delta found for contract refresh"
             )
         sections.extend(context_delta)
+        if not snapshot_context.static_preflight_verified:
+            static_rules = {
+                key: snapshot_context.topology[key]
+                for key in _PREFLIGHT_STATIC_RULE_KEYS
+                if _rule_entries(snapshot_context.topology, key)
+            }
+            if static_rules:
+                sections.append(
+                    "## Scoped Static Topology Constraints (preflight not verified for this revision)\n"
+                    "No clean snapshot-bound preflight result was supplied for this incremental review; "
+                    "verify the target snapshot directly against these scoped constraints:\n"
+                    + _render_declared_topology(static_rules)
+                )
     if inc_scope and inc_scope.reviewable_files:
         sections.append(
             _render_bounded_diff_section(

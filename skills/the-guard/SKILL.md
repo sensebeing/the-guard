@@ -42,7 +42,8 @@ and requires a fresh receipt. When prompt construction receives a clean snapshot
 arrays (`retired_tables`, `forbidden_patterns`, `exclusive_sql_owners`) are folded into compact
 statically-enforced summaries in rendered LLM prompts while keeping `modules` projections and `v3`
 scoped receipt digests unchanged (direct Python API calls without a matching clean preflight
-retain the complete rule entries). Incremental prompts enforce high-signal blocking, anti-escalation, and prior-`GO`
+retain complete rule entries on full prompts and include scoped static constraints on incremental
+continuations). Incremental prompts enforce high-signal blocking, anti-escalation, and prior-`GO`
 anti-reopen guardrails. Full prompts prioritize owner documents within a 180,000 UTF-8 byte
 budget and use heading indexes with committed read commands for oversized documents. Findings
 use manifest rule IDs, and a `NO-GO` verdict requires a concrete blocking finding.

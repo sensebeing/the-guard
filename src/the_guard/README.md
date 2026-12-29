@@ -193,7 +193,8 @@ construction receives a clean `SnapshotPreflight` bound to the same snapshot, sc
 (`retired_tables`, `forbidden_patterns`, `exclusive_sql_owners`) are folded into compact
 statically-enforced summaries in rendered prompts without altering scoped receipt digests
 (`_scoped_config_payload`), whereas direct Python API calls without a matching clean preflight
-retain the complete constraint entries. Root instructions, root `ARCHITECTURE.md` and touched module
+retain the complete constraint entries (and incremental API continuations without a matching clean
+preflight explicitly include scoped static topology constraints for the target snapshot). Root instructions, root `ARCHITECTURE.md` and touched module
 `AGENTS.md` / `CLAUDE.md` have priority with a 60,000 UTF-8 byte per-file limit. Other reference
 documents have a 24,000 UTF-8 byte limit. The document section has a 180,000 UTF-8 byte budget.
 Oversized documents use a heading index with `<start>-<end>` line ranges and bounded `sed -n` /

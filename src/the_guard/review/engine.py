@@ -755,6 +755,7 @@ def _prepare_review_execution(
                 reviewer_note=eff_note,
                 policy=policy,
                 config=contract_config,
+                preflight=preflight,
             )
         except _PriorModuleContextUnavailable as exc:
             if not force and not change_causes:
