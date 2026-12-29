@@ -28,15 +28,18 @@ from the_guard.review.engine import (
     _provider_review_plan,
     build_review_prompt,
     collect_review_scope,
+    evaluate_snapshot_preflight,
     resolve_provider_order,
     run_architecture_review,
 )
 from the_guard.review.prompt import (
+    _project_topology_for_prompt,
     _render_bounded_diff_section,
     _snapshot_context,
     build_incremental_review_prompt,
 )
 from the_guard.review.provider import (
+    DEFAULT_INCREMENTAL_REVIEW_EFFORT,
     _has_provider_credentials,
     _prune_isolated_codex_homes,
     isolated_codex_home,
@@ -3334,6 +3337,82 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             ),
             ("override", "high"),
         )
+        self.assertEqual(DEFAULT_INCREMENTAL_REVIEW_EFFORT, "medium")
+        inc_models = {
+            "codex": {
+                "model": " gpt-6-astra ",
+                "effort": "high",
+                "incremental_effort": " medium ",
+                "extra": "ignored",
+            },
+            "agy": {"effort": "low", "incremental_effort": 123},
+            "claude": {"effort": "high"},
+        }
+        self.assertEqual(
+            _normalize_provider_models(inc_models),
+            {
+                "codex": {
+                    "model": "gpt-6-astra",
+                    "effort": "high",
+                    "incremental_effort": "medium",
+                },
+                "agy": {"effort": "low"},
+                "claude": {"effort": "high"},
+            },
+        )
+        inc_payload = {"provider_models": inc_models}
+        # Full mode defaults to high and ignores incremental_effort / THE_GUARD_INCREMENTAL_EFFORT.
+        self.assertEqual(
+            resolve_provider_model_config(
+                "codex",
+                inc_payload,
+                {"THE_GUARD_INCREMENTAL_EFFORT": "low"},
+                mode="full",
+            ),
+            ("gpt-6-astra", "high"),
+        )
+        # Incremental mode defaults to medium even when full effort is high.
+        self.assertEqual(
+            resolve_provider_model_config("claude", inc_payload, {}, mode="incremental"),
+            ("", "medium"),
+        )
+        # Explicit full effort=low is preserved (never bumped up to medium).
+        self.assertEqual(
+            resolve_provider_model_config("agy", inc_payload, {}, mode="incremental"),
+            ("", "low"),
+        )
+        # Configured incremental_effort overrides default medium.
+        self.assertEqual(
+            resolve_provider_model_config(
+                "codex",
+                {"provider_models": {"codex": {"effort": "low", "incremental_effort": "high"}}},
+                {},
+                mode="incremental",
+            ),
+            ("", "high"),
+        )
+        # Env precedence: THE_GUARD_INCREMENTAL_EFFORT > THE_GUARD_REVIEW_EFFORT > settings.
+        self.assertEqual(
+            resolve_provider_model_config(
+                "codex",
+                {"provider_models": {"codex": {"incremental_effort": "low"}}},
+                {"THE_GUARD_REVIEW_EFFORT": "high"},
+                mode="incremental",
+            ),
+            ("", "high"),
+        )
+        self.assertEqual(
+            resolve_provider_model_config(
+                "codex",
+                {"provider_models": {"codex": {"incremental_effort": "high"}}},
+                {
+                    "THE_GUARD_REVIEW_EFFORT": "high",
+                    "THE_GUARD_INCREMENTAL_EFFORT": "low",
+                },
+                mode="incremental",
+            ),
+            ("", "low"),
+        )
 
     def test_cooldown_updates_prune_invalid_entries_and_keep_all_providers_as_fallbacks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4101,3 +4180,238 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
                 self.assertEqual(json.loads(stdout.getvalue())["status"], "EXEMPT")
                 recorded.append(wrapped_scope.call_args.kwargs["main_branch"])
             self.assertEqual(recorded, ["refs/heads/main"])
+
+    def test_prompt_folds_preflight_static_topology_rules_without_affecting_contract_digest(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self._init_repo(Path(td))
+            (repo / ".guard").mkdir()
+            (repo / "services/a").mkdir(parents=True)
+            (repo / "services/b").mkdir(parents=True)
+            (repo / "services/a/app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "services/b/lib.py").write_text("y = 1\n", encoding="utf-8")
+            base_topology = {
+                "layers": {"foundation": ["foundation"], "domain": ["foundation", "domain"]},
+                "modules": [
+                    {
+                        "path": "services/a",
+                        "layer": "domain",
+                        "dependencies": ["services/b"],
+                        "role": "Primary feature owner",
+                    },
+                    {
+                        "path": "services/b",
+                        "layer": "foundation",
+                        "dependencies": [],
+                        "role": "Shared foundation",
+                    },
+                ],
+                "retired_tables": [
+                    {
+                        "scope_prefixes": ["services/a"],
+                        "tables": ["legacy_jobs", "legacy_runs"],
+                        "message": "RETIRED_TABLE_RAW_DETAIL_MARKER",
+                    },
+                    {
+                        "scope_prefixes": ["services/a/"],
+                        "tables": ["legacy_runs", "legacy_audit"],
+                    },
+                ],
+                "forbidden_patterns": [
+                    {
+                        "scope_prefixes": ["services/a"],
+                        "literal_or_regex": "RAW_FORBIDDEN_REGEX_MARKER",
+                        "literal": True,
+                        "message": "FORBIDDEN_PATTERN_RAW_MSG",
+                    }
+                ],
+                "exclusive_sql_owners": [
+                    {
+                        "table": "owned_events",
+                        "owners": ["services/b/lib.py"],
+                        "scope_prefixes": ["services/a"],
+                    }
+                ],
+                "forbidden_imports": [
+                    {"scope_prefixes": ["services/a"], "imports": ["forbidden.pkg"]}
+                ],
+            }
+            (repo / ".guard/config.json").write_text(
+                json.dumps({"topology": base_topology}, indent=2), encoding="utf-8"
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "seed static topology rules")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "-C", "topic")
+
+            (repo / "services/a/app.py").write_text("x = 2\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "touch services/a")
+
+            scope = collect_review_scope(repo)
+            cfg = load_config(repo, revision=scope.head_sha)
+            pol = load_policy(repo, revision=scope.head_sha, config=cfg)
+            digest_v1 = compute_review_contract_digest(
+                pol, cfg, repo_root=repo, revision=scope.head_sha, scope=scope
+            )
+            # 1) Direct API calls without a clean matching SnapshotPreflight retain full constraints.
+            unverified_prompt = build_review_prompt(repo, scope, config=cfg, policy=pol)
+            unverified_topo = unverified_prompt.split("## Declared topology\n", 1)[1].split("\n## ", 1)[0]
+            unverified_rendered, _ = json.JSONDecoder().raw_decode(
+                unverified_topo[unverified_topo.index("{"):]
+            )
+            self.assertIn("RETIRED_TABLE_RAW_DETAIL_MARKER", unverified_prompt)
+            self.assertIn("RAW_FORBIDDEN_REGEX_MARKER", unverified_prompt)
+            self.assertIn("services/b/lib.py", unverified_prompt)
+            self.assertIsInstance(unverified_rendered["retired_tables"], list)
+            self.assertIsInstance(unverified_rendered["forbidden_patterns"], list)
+            self.assertIsInstance(unverified_rendered["exclusive_sql_owners"], list)
+
+            direct_prompts: list[str] = []
+            direct_res = run_architecture_review(
+                repo,
+                force=True,
+                reviewer_fn=lambda p: (
+                    direct_prompts.append(p)
+                    or {"verdict": "GO", "summary": "ok", "blocking_findings": []}
+                ),
+            )
+            self.assertEqual(direct_res.verdict, "GO")
+            self.assertIn("RAW_FORBIDDEN_REGEX_MARKER", direct_prompts[0])
+            self.assertIn("services/b/lib.py", direct_prompts[0])
+            self.assertNotIn('"enforced_statically": true', direct_prompts[0])
+
+            # 2) Clean SnapshotPreflight bound to this exact snapshot folds static rules.
+            preflight = evaluate_snapshot_preflight(repo)
+            self.assertEqual(preflight.static_findings, ())
+            prompt = build_review_prompt(repo, scope, config=cfg, policy=pol, preflight=preflight)
+            topo_section = prompt.split("## Declared topology\n", 1)[1].split("\n## ", 1)[0]
+            rendered, _ = json.JSONDecoder().raw_decode(topo_section[topo_section.index("{"):])
+
+            # Static rules are folded into compact summaries; raw rule prose is absent.
+            self.assertNotIn("RETIRED_TABLE_RAW_DETAIL_MARKER", prompt)
+            self.assertNotIn("RAW_FORBIDDEN_REGEX_MARKER", prompt)
+            self.assertNotIn("FORBIDDEN_PATTERN_RAW_MSG", prompt)
+            self.assertEqual(
+                rendered["retired_tables"],
+                {
+                    "enforced_statically": True,
+                    "entry_count": 2,
+                    "table_count": 3,
+                    "scopes": ["services/a", "services/a/"],
+                    "note": (
+                        "Enforced fail-closed by preflight static topology guard; "
+                        "inspect .guard/config.json only if auditing schema/table migrations or config edits."
+                    ),
+                },
+            )
+            self.assertEqual(
+                rendered["forbidden_patterns"],
+                {
+                    "enforced_statically": True,
+                    "rule_count": 1,
+                    "scopes": ["services/a"],
+                    "note": (
+                        "Enforced fail-closed by preflight static topology guard; "
+                        "inspect .guard/config.json only if auditing pattern/config edits."
+                    ),
+                },
+            )
+            self.assertEqual(
+                rendered["exclusive_sql_owners"],
+                {
+                    "enforced_statically": True,
+                    "table_count": 1,
+                    "tables": ["owned_events"],
+                    "note": "Enforced fail-closed by preflight static topology guard.",
+                },
+            )
+            # Modules list structure and forbidden_imports remain intact.
+            by_path = {m["path"]: m for m in rendered["modules"]}
+            self.assertEqual(by_path["services/a"]["role"], "Primary feature owner")
+            self.assertEqual(by_path["services/b"]["role"], "Shared foundation")
+            self.assertEqual(
+                rendered["forbidden_imports"],
+                [{"scope_prefixes": ["services/a"], "imports": ["forbidden.pkg"]}],
+            )
+            # run_architecture_review with verified preflight also folds static rules.
+            preflight_prompts: list[str] = []
+            run_architecture_review(
+                repo,
+                scope=preflight.scope,
+                config=preflight.config,
+                policy=preflight.policy,
+                preflight=preflight,
+                force=True,
+                reviewer_fn=lambda p: (
+                    preflight_prompts.append(p)
+                    or {"verdict": "GO", "summary": "ok", "blocking_findings": []}
+                ),
+            )
+            self.assertIn('"enforced_statically": true', preflight_prompts[0])
+            self.assertNotIn("RAW_FORBIDDEN_REGEX_MARKER", preflight_prompts[0])
+
+            # Failed preflight (non-empty static_findings) must NOT fold constraints.
+            failed_preflight = replace(preflight, static_findings=("static-violation",))
+            failed_prompt = build_review_prompt(
+                repo, scope, config=cfg, policy=pol, preflight=failed_preflight
+            )
+            self.assertIn("RAW_FORBIDDEN_REGEX_MARKER", failed_prompt)
+            self.assertNotIn('"enforced_statically": true', failed_prompt)
+
+            # Empty rule arrays are kept as-is without adding summary noise.
+            empty_projected = _project_topology_for_prompt(
+                {
+                    "retired_tables": [],
+                    "forbidden_patterns": [],
+                    "exclusive_sql_owners": [],
+                    "modules": [],
+                }
+            )
+            self.assertEqual(empty_projected["retired_tables"], [])
+            self.assertEqual(empty_projected["forbidden_patterns"], [])
+            self.assertEqual(empty_projected["exclusive_sql_owners"], [])
+
+            # Modifying a folded static rule invalidates stale preflight, changes contract_digest,
+            # and folds again once a fresh SnapshotPreflight passes on the new commit.
+            updated_topology = json.loads(json.dumps(base_topology))
+            updated_topology["forbidden_patterns"][0]["literal_or_regex"] = "RAW_FORBIDDEN_REGEX_V2"
+            (repo / ".guard/config.json").write_text(
+                json.dumps({"topology": updated_topology}, indent=2), encoding="utf-8"
+            )
+            _git(repo, "commit", "-am", "update forbidden_patterns")
+            scope2 = collect_review_scope(repo)
+            cfg2 = load_config(repo, revision=scope2.head_sha)
+            pol2 = load_policy(repo, revision=scope2.head_sha, config=cfg2)
+            digest_v2 = compute_review_contract_digest(
+                pol2, cfg2, repo_root=repo, revision=scope2.head_sha, scope=scope2
+            )
+            self.assertNotEqual(digest_v1, digest_v2)
+            stale_prompt = build_review_prompt(repo, scope2, config=cfg2, policy=pol2, preflight=preflight)
+            self.assertIn("RAW_FORBIDDEN_REGEX_V2", stale_prompt)
+            preflight2 = evaluate_snapshot_preflight(repo)
+            prompt2 = build_review_prompt(repo, scope2, config=cfg2, policy=pol2, preflight=preflight2)
+            self.assertNotIn("RAW_FORBIDDEN_REGEX_V2", prompt2)
+            self.assertIn("inspect its diff directly via the batch diff", prompt2)
+
+            # 3) CLI `guard review run` forwards its verified SnapshotPreflight to run_architecture_review.
+            with patch(
+                "the_guard.review.cli.run_architecture_review",
+                return_value=review_session.ReviewResult(
+                    verdict="GO",
+                    summary="cli ok",
+                    blocking_findings=(),
+                    provider="codex",
+                    patch_digest=scope2.patch_digest,
+                    head_sha=scope2.head_sha,
+                    merge_base=scope2.merge_base,
+                    mode="full",
+                ),
+            ) as cli_run, contextlib.redirect_stdout(io.StringIO()):
+                code = review_main(
+                    ["run", "--repo-root", str(repo), "--base", "origin/main"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 0)
+            forwarded_preflight = cli_run.call_args.kwargs["preflight"]
+            self.assertTrue(forwarded_preflight.verified_for(scope2, cfg2))

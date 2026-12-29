@@ -146,7 +146,10 @@ failover. The retry count (up to three)
 and backoff are configurable through `THE_GUARD_REVIEW_TRANSIENT_RETRIES` and
 `THE_GUARD_REVIEW_RETRY_BACKOFF_SECONDS`. The default stall and runaway limits are 600 and 1800
 seconds. `--force` starts a full review and prints a warning when it bypasses reusable evidence.
-All providers receive prompts on stdin and default to `high` effort. Agy receives a
+All providers receive prompts on stdin; full reviews default to `high` effort and incremental
+reviews default to `medium` effort (`THE_GUARD_INCREMENTAL_EFFORT` > `THE_GUARD_REVIEW_EFFORT` >
+`provider_models.<provider>.incremental_effort` > explicit `effort: "low"` > `"medium"`, automatically
+restoring full-mode effort when `resume_failed` falls back to a full run). Agy receives a
 `stream-json` user event and resumes via `--conversation`. Every `repository` snapshot Git call injects
 `-c core.fsmonitor=false`, so a wedged worktree fsmonitor cannot stall review. Full runs record the
 objective cause in bounded run metadata as `full_review_reason`: `force`, `no_prior_session`,
@@ -184,7 +187,14 @@ to inspect `.guard/config.json` via its batch diff instead of dumping the full f
 modules retain full declarations (including `role` and `boundary_docs`), one-hop
 upstream/downstream neighbours retain `path`, `layer`, `dependencies`, `retired`, and `role`, and
 unrelated modules keep structural fields (`path`, `layer`, `dependencies`, `retired`) while
-directing reviewers not to dump full `.guard/config.json` or `ARCHITECTURE.md`. Root instructions, root `ARCHITECTURE.md` and touched module
+directing reviewers not to dump full `.guard/config.json` or `ARCHITECTURE.md`; when prompt
+construction receives a clean `SnapshotPreflight` bound to the same snapshot, scope, and config
+(as passed by the CLI review path), non-empty preflight-enforced static rule arrays
+(`retired_tables`, `forbidden_patterns`, `exclusive_sql_owners`) are folded into compact
+statically-enforced summaries in rendered prompts without altering scoped receipt digests
+(`_scoped_config_payload`), whereas direct Python API calls without a matching clean preflight
+retain the complete constraint entries (and incremental API continuations without a matching clean
+preflight explicitly include scoped static topology constraints for the target snapshot). Root instructions, root `ARCHITECTURE.md` and touched module
 `AGENTS.md` / `CLAUDE.md` have priority with a 60,000 UTF-8 byte per-file limit. Other reference
 documents have a 24,000 UTF-8 byte limit. The document section has a 180,000 UTF-8 byte budget.
 Oversized documents use a heading index with `<start>-<end>` line ranges and bounded `sed -n` /
@@ -195,7 +205,8 @@ changed boundary, architecture blueprint, declared module `role`, applicable pol
 (`## Updated Policy Rules`), and task blueprint context.
 A same-patch rebase (including mechanical `.guard/config.json` rebases with semantically identical
 branch deltas) with updated touched boundaries, architecture blueprints, touched/one-hop-neighbour
-`role` prose, or upstream applicable policy rule details resumes when the verified session can
+`role` prose, upstream applicable policy rule details, or drifted/updated task blueprints — as well as
+same-`HEAD` contract/blueprint refreshes — resumes when the verified session can
 inspect the bounded delta without exceeding the 8,000-character rule-diff limit or document budget
 (failing closed to a full review with exact `contract_change_causes` and `contract_change_details` otherwise). Both full and
 incremental prompts enforce High-Signal Blocking tiering (separating hard-blocking defects from

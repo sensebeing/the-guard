@@ -6758,3 +6758,316 @@ class ArchitectureReviewSessionTests(ArchitectureReviewTestCase):
             self.assertNotIn("review_selector:rule_scope_globs", remove_engine_inv.details)
             self.assertEqual(remove_engine_inv.causes, ("docs/shared.md",))
             self.assertEqual(remove_engine_inv.details, ("applicable_rules_changed:guard.tool-only",))
+
+    def test_rebase_upstream_blueprint_drift_resumes_incrementally_instead_of_full(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"] = {"blueprint_globs": ["docs/plans/*.md"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            (repo / "docs/plans").mkdir(parents=True, exist_ok=True)
+            (repo / "docs/plans/feature.md").write_text(
+                "# Feature Blueprint\nSection A: baseline\n\n\n\nSection B: v1\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".guard/config.json", "docs/plans/feature.md")
+            _git(repo, "commit", "-m", "add baseline task blueprint")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            (repo / "docs/plans/feature.md").write_text(
+                "# Feature Blueprint\nSection A: baseline\n\n\n\nSection B: branch edit\n",
+                encoding="utf-8",
+            )
+            _git(repo, "commit", "-am", "branch edits Section B of blueprint")
+            first = run_architecture_review(repo, env=env, force=True)
+            self.assertEqual((first.mode, first.verdict), ("full", "GO"))
+            prior = load_review_session(repo)
+            assert prior is not None
+            self.assertIn("docs/plans/feature.md", prior.task_blueprint_anchors)
+
+            # Upstream edits Section A cleanly; branch rebases keeping identical patch_digest
+            # and identical receipt contract_digest (blueprint is outside contract_digest).
+            _git(repo, "switch", "main")
+            (repo / "docs/plans/feature.md").write_text(
+                "# Feature Blueprint\nSection A: UPSTREAM_BLUEPRINT_CHANGE\n\n\n\nSection B: v1\n",
+                encoding="utf-8",
+            )
+            _git(repo, "commit", "-am", "upstream edits Section A of blueprint")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            rebased = collect_review_scope(repo)
+            self.assertEqual(rebased.patch_digest, first.patch_digest)
+            rebased_cfg = load_config(repo, revision=rebased.head_sha)
+            rebased_pol = load_policy(repo, revision=rebased.head_sha, config=rebased_cfg)
+            self.assertEqual(
+                compute_review_contract_digest(
+                    rebased_pol, rebased_cfg, repo_root=repo, revision=rebased.head_sha, scope=rebased
+                ),
+                prior.contract_digest,
+            )
+            self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased, persist=False))
+
+            plan = plan_architecture_review(repo, env=env)
+            self.assertEqual((plan.mode, plan.full_review_reason), ("incremental", ""))
+
+            second = run_architecture_review(repo, env=env)
+            self.assertEqual((second.mode, second.verdict), ("incremental", "GO"))
+            meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual(meta["resume_session_id"], first.session_id)
+            self.assertEqual(meta["effort"], "medium")
+            prompt_text = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertIn("## Updated Task Blueprints", prompt_text)
+            self.assertIn("UPSTREAM_BLUEPRINT_CHANGE", prompt_text)
+
+    def test_same_head_contract_refresh_resumes_with_delta_and_fails_closed_without_delta(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, first = self._start_module_review(Path(td))
+            prior = load_review_session(repo)
+            assert prior is not None
+
+            # Advance upstream boundary doc and rebase so HEAD moves to H2, then simulate
+            # a same-HEAD session whose context_head_sha is still H1 with stale receipt contract.
+            _git(repo, "switch", "main")
+            (repo / "docs/a-owner.md").write_text("a boundary SAME_HEAD_REFRESH_DELTA\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "upstream edits a-owner.md")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            rebased = collect_review_scope(repo)
+            self.assertEqual(rebased.patch_digest, first.patch_digest)
+
+            save_review_session(
+                repo,
+                replace(
+                    prior,
+                    last_head_sha=rebased.head_sha,
+                    merge_base=rebased.merge_base,
+                    last_context_head_sha=prior.last_head_sha,
+                    last_context_merge_base=prior.merge_base,
+                    contract_digest="stale-same-head-contract",
+                ),
+            )
+            plan = plan_architecture_review(repo, env=env)
+            self.assertEqual((plan.mode, plan.full_review_reason), ("incremental", ""))
+            refreshed = run_architecture_review(repo, env=env)
+            self.assertEqual((refreshed.mode, refreshed.verdict), ("incremental", "GO"))
+            prompt_text = Path(refreshed.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertIn("SAME_HEAD_REFRESH_DELTA", prompt_text)
+
+            # Same-HEAD with contract mismatch (and no reusable receipt) but NO inspectable delta
+            # (context_head_sha == head_sha) must fail closed to a full review instead of looping incrementally.
+            for receipt_file in (repo / ".git/the-guard-receipts").glob("*.json"):
+                receipt_file.unlink()
+            updated = load_review_session(repo)
+            assert updated is not None
+            save_review_session(repo, replace(updated, contract_digest="bogus-contract-no-delta"))
+            fallback_plan = plan_architecture_review(repo, env=env)
+            self.assertEqual((fallback_plan.mode, fallback_plan.full_review_reason), ("full", "contract_changed"))
+
+            # Pure NO-GO re-run on unchanged HEAD without note/contract/blueprint changes stays no_incremental_delta.
+            save_review_session(repo, replace(updated, last_verdict="NO-GO"))
+            no_delta_plan = plan_architecture_review(repo, env=env)
+            self.assertEqual((no_delta_plan.mode, no_delta_plan.full_review_reason), ("full", "no_incremental_delta"))
+
+    def test_incremental_effort_defaults_to_medium_and_restores_high_on_resume_fallback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, first = self._start_module_review(Path(td))
+            first_meta = json.loads(Path(first.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual((first.mode, first_meta["effort"]), ("full", "high"))
+
+            # Round 2 incremental uses medium effort by default and records it in meta & index.jsonl.
+            (repo / "services/a/main.py").write_text("value = 3\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "round 2 incremental")
+            second = run_architecture_review(repo, env=env)
+            second_meta = json.loads(Path(second.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual((second.mode, second_meta["effort"]), ("incremental", "medium"))
+            index_records = [
+                json.loads(line)
+                for line in (Path(second.log_path).parent / "index.jsonl").read_text().splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(index_records[-1]["effort"], "medium")
+
+            # Round 3: resume fails -> fallback to full automatically restores effort=high.
+            (repo / "services/a/main.py").write_text("value = 4\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "round 3 resume fallback")
+            observed: list[tuple[str, str, str]] = []
+            from the_guard.review import engine as review_engine
+
+            orig_invoke = review_engine._invoke_provider
+
+            def _fail_resume_once(*args, **kwargs):
+                observed.append((kwargs["mode"], kwargs["effort"], kwargs["full_review_reason"]))
+                if kwargs["mode"] == "incremental":
+                    raise RuntimeError("session expired")
+                return orig_invoke(*args, **kwargs)
+
+            with mock.patch("the_guard.review.engine._invoke_provider", side_effect=_fail_resume_once):
+                third = run_architecture_review(repo, env=env)
+            self.assertEqual(
+                observed,
+                [
+                    ("incremental", "medium", ""),
+                    ("full", "high", "resume_failed"),
+                ],
+            )
+            third_meta = json.loads(Path(third.log_path.replace(".events.jsonl", ".meta.json")).read_text())
+            self.assertEqual(
+                (third.mode, third_meta["full_review_reason"], third_meta["effort"]),
+                ("full", "resume_failed", "high"),
+            )
+
+    def test_rebase_same_branch_patch_upstream_anchored_blueprint_edit_resumes_incrementally(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["review"] = {"blueprint_globs": ["docs/plans/*.md"]}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            (repo / "docs/plans").mkdir(parents=True, exist_ok=True)
+            (repo / "docs/plans/anchored.md").write_text(
+                "# Anchored Blueprint\nInvariant: v1\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".guard/config.json", "docs/plans/anchored.md")
+            _git(repo, "commit", "-m", "add anchored task blueprint")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+            # Reference the blueprint via --note without modifying it on the branch so it is
+            # already anchored in prior_session.task_blueprint_anchors.
+            first = run_architecture_review(
+                repo, env=env, force=True, reviewer_note="Check docs/plans/anchored.md"
+            )
+            self.assertEqual((first.mode, first.verdict), ("full", "GO"))
+            prior = load_review_session(repo)
+            assert prior is not None
+            self.assertIn("docs/plans/anchored.md", prior.task_blueprint_anchors)
+
+            # Upstream edits the already-anchored blueprint; branch rebases with identical patch.
+            _git(repo, "switch", "main")
+            (repo / "docs/plans/anchored.md").write_text(
+                "# Anchored Blueprint\nInvariant: v2_UPSTREAM_ANCHORED_EDIT\n", encoding="utf-8"
+            )
+            _git(repo, "commit", "-am", "upstream edits already-anchored blueprint")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            rebased = collect_review_scope(repo)
+            self.assertEqual(rebased.patch_digest, first.patch_digest)
+            self.assertIsNone(resolve_or_carry_forward_receipt(repo, rebased, persist=False))
+
+            # Exercise both last_patch_digest == scope.patch_digest and same_branch_patch == True.
+            from the_guard.review.contract import IncrementalReviewScope
+
+            empty_delta = IncrementalReviewScope(
+                base_head_sha=prior.last_head_sha,
+                target_head_sha=rebased.head_sha,
+                changed_files=(),
+                reviewable_files=(),
+                submodule_changes=(),
+                changed_blueprints=(),
+            )
+            with mock.patch(
+                "the_guard.review.engine._collect_branch_delta", return_value=empty_delta
+            ):
+                plan = plan_architecture_review(repo, env=env)
+                self.assertEqual((plan.mode, plan.full_review_reason), ("incremental", ""))
+                second = run_architecture_review(repo, env=env)
+            self.assertEqual((second.mode, second.verdict), ("incremental", "GO"))
+            prompt_text = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertIn("## Updated Task Blueprints", prompt_text)
+            self.assertIn("v2_UPSTREAM_ANCHORED_EDIT", prompt_text)
+
+    def test_cli_compacted_session_restores_static_constraints_on_direct_api_incremental_resume(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, env, _ = self._start_module_review(Path(td))
+            _git(repo, "switch", "main")
+            cfg_path = repo / ".guard/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["topology"]["forbidden_patterns"] = [
+                {
+                    "scope_prefixes": ["services/a"],
+                    "literal_or_regex": "UNCHECKED_API_FORBIDDEN_EXPR",
+                    "literal": True,
+                }
+            ]
+            cfg["topology"]["exclusive_sql_owners"] = [
+                {
+                    "table": "jobs_table",
+                    "owners": ["services/b/main.py"],
+                    "scope_prefixes": ["services/a"],
+                }
+            ]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "add scoped static rules for services/a")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+            _git(repo, "switch", "topic")
+            _git(repo, "rebase", "main")
+
+            # Round 1: verified preflight (CLI path) folds static rules in full prompt.
+            preflight1 = evaluate_snapshot_preflight(repo)
+            self.assertEqual(preflight1.static_findings, ())
+            first = run_architecture_review(
+                repo,
+                scope=preflight1.scope,
+                config=preflight1.config,
+                policy=preflight1.policy,
+                preflight=preflight1,
+                force=True,
+                env=env,
+            )
+            self.assertEqual((first.mode, first.verdict), ("full", "GO"))
+            first_prompt = Path(first.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertIn('"enforced_statically": true', first_prompt)
+            self.assertNotIn("UNCHECKED_API_FORBIDDEN_EXPR", first_prompt)
+            self.assertNotIn("services/b/main.py", first_prompt)
+
+            # Round 2: new commit in services/a reviewed via direct Python API WITHOUT preflight.
+            # Incremental continuation must explicitly supply the scoped static constraints.
+            (repo / "services/a/main.py").write_text("value = 99\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "round 2 change without preflight")
+            second = run_architecture_review(repo, env=env)
+            self.assertEqual((second.mode, second.verdict), ("incremental", "GO"))
+            second_prompt = Path(second.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertIn(
+                "## Scoped Static Topology Constraints (preflight not verified for this revision)",
+                second_prompt,
+            )
+            self.assertIn("UNCHECKED_API_FORBIDDEN_EXPR", second_prompt)
+            self.assertIn("services/b/main.py", second_prompt)
+
+            # Round 3: new commit reviewed WITH a clean SnapshotPreflight omits the extra section.
+            (repo / "services/a/main.py").write_text("value = 100\n", encoding="utf-8")
+            _git(repo, "commit", "-am", "round 3 change with clean preflight")
+            preflight3 = evaluate_snapshot_preflight(repo)
+            self.assertEqual(preflight3.static_findings, ())
+            third = run_architecture_review(
+                repo,
+                scope=preflight3.scope,
+                config=preflight3.config,
+                policy=preflight3.policy,
+                preflight=preflight3,
+                env=env,
+            )
+            self.assertEqual((third.mode, third.verdict), ("incremental", "GO"))
+            third_prompt = Path(third.log_path.replace(".events.jsonl", ".prompt.md")).read_text()
+            self.assertNotIn("Scoped Static Topology Constraints", third_prompt)
+            self.assertNotIn("UNCHECKED_API_FORBIDDEN_EXPR", third_prompt)

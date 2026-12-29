@@ -38,6 +38,7 @@ from .session import (
 )
 
 ISOLATED_CODEX_HOME_MAX_AGE_SECONDS = 24 * 3600
+DEFAULT_INCREMENTAL_REVIEW_EFFORT = "medium"
 
 
 def _directory_is_usable(directory: Path) -> bool:
@@ -438,7 +439,7 @@ def _normalize_provider_models(raw: Any) -> dict[str, dict[str, str]]:
             continue
         values = {
             key: settings[key].strip()
-            for key in ("model", "effort")
+            for key in ("model", "effort", "incremental_effort")
             if isinstance(settings.get(key), str) and settings[key].strip()
         }
         if values:
@@ -513,6 +514,8 @@ def resolve_provider_model_config(
     provider: str,
     config_payload: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
+    *,
+    mode: str = "full",
 ) -> tuple[str, str]:
     eff_env = dict(os.environ if env is None else env)
     settings = _normalize_provider_models(
@@ -521,11 +524,23 @@ def resolve_provider_model_config(
     model = eff_env.get("THE_GUARD_REVIEW_MODEL", "").strip() or settings.get(
         "model", ""
     )
-    effort = (
-        eff_env.get("THE_GUARD_REVIEW_EFFORT", "").strip()
-        or settings.get("effort", "")
-        or DEFAULT_REVIEW_EFFORT
-    )
+    if mode == "incremental":
+        effort = (
+            eff_env.get("THE_GUARD_INCREMENTAL_EFFORT", "").strip()
+            or eff_env.get("THE_GUARD_REVIEW_EFFORT", "").strip()
+            or settings.get("incremental_effort", "")
+            or (
+                "low"
+                if settings.get("effort", "").lower() == "low"
+                else DEFAULT_INCREMENTAL_REVIEW_EFFORT
+            )
+        )
+    else:
+        effort = (
+            eff_env.get("THE_GUARD_REVIEW_EFFORT", "").strip()
+            or settings.get("effort", "")
+            or DEFAULT_REVIEW_EFFORT
+        )
     return model, effort
 
 

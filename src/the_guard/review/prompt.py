@@ -26,6 +26,7 @@ from .contract import (
     MAX_REVIEWER_NOTE_CHARS,
     IncrementalReviewScope,
     ReviewScope,
+    SnapshotPreflight,
 )
 from .repository import (
     _classify_file_tier,
@@ -706,6 +707,11 @@ class _SnapshotDocument:
 
 _NEIGHBOUR_MODULE_KEYS = ("path", "layer", "dependencies", "retired", "role")
 _UNRELATED_MODULE_KEYS = ("path", "layer", "dependencies", "retired")
+_PREFLIGHT_STATIC_RULE_KEYS = (
+    "retired_tables",
+    "forbidden_patterns",
+    "exclusive_sql_owners",
+)
 
 
 def _project_topology_module(
@@ -719,6 +725,63 @@ def _project_topology_module(
         return dict(declaration)
     allowed = _NEIGHBOUR_MODULE_KEYS if path in neighbours else _UNRELATED_MODULE_KEYS
     return {key: declaration[key] for key in allowed if key in declaration}
+
+
+def _rule_scopes(entries: Collection[Mapping[str, Any]]) -> list[str]:
+    return sorted({
+        prefix
+        for rule in entries
+        for prefix in rule.get("scope_prefixes", ())
+        if isinstance(prefix, str) and prefix
+    })
+
+
+def _project_topology_for_prompt(topology: Mapping[str, Any]) -> dict[str, Any]:
+    """Fold preflight-enforced static rule arrays into compact summaries for LLM prompts."""
+    projected = dict(topology)
+    retired_entries = list(_rule_entries(projected, "retired_tables"))
+    if retired_entries:
+        retired_tables = {
+            table
+            for rule in retired_entries
+            for table in rule.get("tables", ())
+            if isinstance(table, str) and table
+        }
+        projected["retired_tables"] = {
+            "enforced_statically": True,
+            "entry_count": len(retired_entries),
+            "table_count": len(retired_tables),
+            "scopes": _rule_scopes(retired_entries),
+            "note": (
+                "Enforced fail-closed by preflight static topology guard; "
+                "inspect .guard/config.json only if auditing schema/table migrations or config edits."
+            ),
+        }
+    pattern_entries = list(_rule_entries(projected, "forbidden_patterns"))
+    if pattern_entries:
+        projected["forbidden_patterns"] = {
+            "enforced_statically": True,
+            "rule_count": len(pattern_entries),
+            "scopes": _rule_scopes(pattern_entries),
+            "note": (
+                "Enforced fail-closed by preflight static topology guard; "
+                "inspect .guard/config.json only if auditing pattern/config edits."
+            ),
+        }
+    owner_entries = list(_rule_entries(projected, "exclusive_sql_owners"))
+    if owner_entries:
+        owner_tables = sorted({
+            table
+            for rule in owner_entries
+            if isinstance(table := rule.get("table"), str) and table
+        })
+        projected["exclusive_sql_owners"] = {
+            "enforced_statically": True,
+            "table_count": len(owner_tables),
+            "tables": owner_tables,
+            "note": "Enforced fail-closed by preflight static topology guard.",
+        }
+    return projected
 
 
 def _render_declared_topology(topology: Mapping[str, Any]) -> str:
@@ -766,6 +829,7 @@ class _ReviewSnapshotContext:
     task_blueprint_anchors: dict[str, tuple[str, ...]]
     topology_projected: bool = False
     pointer_boundary_docs: tuple[str, ...] = ()
+    static_preflight_verified: bool = False
 
     @cached_property
     def sections(self) -> list[str]:
@@ -796,9 +860,15 @@ class _ReviewSnapshotContext:
                 "\nNote: .guard/config.json changed in this branch; inspect its diff directly "
                 "via the batch diff rather than dumping the entire file."
             )
+        topology_for_prompt = (
+            _project_topology_for_prompt(self.topology)
+            if self.static_preflight_verified
+            else self.topology
+        )
         sections = [
             f"Project: {self.project_title}", topology_heading,
-            _render_declared_topology(self.topology), *budget.render(),
+            _render_declared_topology(topology_for_prompt),
+            *budget.render(),
         ]
         if self.pointer_boundary_docs:
             pointers = ", ".join(f"`{path}`" for path in self.pointer_boundary_docs)
@@ -901,6 +971,7 @@ def _snapshot_context(
     initial_reviewed_sha: str = "",
     prior_reviewed_sha: str = "",
     task_blueprint_anchors: Mapping[str, str | tuple[str, ...]] | None = None,
+    preflight: SnapshotPreflight | None = None,
 ) -> _ReviewSnapshotContext:
     config = config or load_config(repo_root, revision=scope.head_sha)
     declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
@@ -1069,6 +1140,10 @@ def _snapshot_context(
         tuple(full_document_paths), selection, pinned_anchors, anchors,
         topology_projected=topology_projected,
         pointer_boundary_docs=pointer_boundary_docs,
+        static_preflight_verified=(
+            isinstance(preflight, SnapshotPreflight)
+            and preflight.verified_for(scope, config)
+        ),
     )
 
 
@@ -1154,6 +1229,7 @@ def build_review_prompt(
     reviewer_note: str = "",
     policy: Policy | None = None,
     config: GuardConfig | None = None,
+    preflight: SnapshotPreflight | None = None,
 ) -> str:
     config = config or load_config(repo_root, revision=scope.head_sha)
     policy = policy or load_policy(repo_root, revision=scope.head_sha, config=config)
@@ -1169,6 +1245,7 @@ def build_review_prompt(
             initial_reviewed_sha=prior_session.initial_head_sha if prior_session else "",
             prior_reviewed_sha=prior_reviewed_sha,
             task_blueprint_anchors=prior_session.task_blueprint_anchors if prior_session else None,
+            preflight=preflight,
         )
     allowed_rule_ids = tuple(rule.id for rule in policy.rules)
     boundary_rule, ownership_rule = _boundary_rules(config.rule_id_prefix, allowed_rule_ids)
@@ -1642,18 +1719,24 @@ def build_incremental_review_prompt(
     snapshot_context: _ReviewSnapshotContext | None = None,
     receipt_contract_changed: bool = True,
     same_branch_patch: bool = False,
+    blueprint_refresh: bool = False,
     reviewer_note: str = "",
     policy: Policy | None = None,
     config: GuardConfig | None = None,
+    preflight: SnapshotPreflight | None = None,
 ) -> str:
-    boundary_refresh = inc_scope is None and _is_boundary_refresh_round(
-        repo_root, scope, session,
-        receipt_contract_changed=receipt_contract_changed,
-        same_branch_patch=same_branch_patch,
+    unchanged_rebuttal = _is_unchanged_rebuttal_round(scope, session, reviewer_note)
+    boundary_refresh = (
+        inc_scope is None
+        and not unchanged_rebuttal
+        and _is_boundary_refresh_round(
+            repo_root, scope, session,
+            receipt_contract_changed=receipt_contract_changed,
+            same_branch_patch=same_branch_patch,
+            blueprint_refresh=blueprint_refresh,
+        )
     )
-    if inc_scope is None and not boundary_refresh and not _is_unchanged_rebuttal_round(
-        scope, session, reviewer_note
-    ):
+    if inc_scope is None and not boundary_refresh and not unchanged_rebuttal:
         raise ValueError(
             "Incremental review requires a verified delta or unchanged-HEAD rebuttal or boundary refresh"
         )
@@ -1720,6 +1803,7 @@ def build_incremental_review_prompt(
             initial_reviewed_sha=session.initial_head_sha,
             prior_reviewed_sha=session.last_head_sha,
             task_blueprint_anchors=session.task_blueprint_anchors,
+            preflight=preflight,
         )
         context_delta = _incremental_context_delta(
             snapshot_context, session, inc_scope,
@@ -1732,6 +1816,19 @@ def build_incremental_review_prompt(
                 "No inspectable boundary or blueprint delta found for contract refresh"
             )
         sections.extend(context_delta)
+        if not snapshot_context.static_preflight_verified:
+            static_rules = {
+                key: snapshot_context.topology[key]
+                for key in _PREFLIGHT_STATIC_RULE_KEYS
+                if _rule_entries(snapshot_context.topology, key)
+            }
+            if static_rules:
+                sections.append(
+                    "## Scoped Static Topology Constraints (preflight not verified for this revision)\n"
+                    "No clean snapshot-bound preflight result was supplied for this incremental review; "
+                    "verify the target snapshot directly against these scoped constraints:\n"
+                    + _render_declared_topology(static_rules)
+                )
     if inc_scope and inc_scope.reviewable_files:
         sections.append(
             _render_bounded_diff_section(

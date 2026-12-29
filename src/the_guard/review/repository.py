@@ -746,16 +746,18 @@ def _is_boundary_refresh_round(
     repo_root: Path, scope: ReviewScope, session: ReviewSessionState | None, *,
     receipt_contract_changed: bool,
     same_branch_patch: bool = False,
+    blueprint_refresh: bool = False,
 ) -> bool:
-    return (
+    context_changed = receipt_contract_changed or blueprint_refresh
+    return bool(
         session is not None
-        and receipt_contract_changed
+        and context_changed
         and (session.last_patch_digest == scope.patch_digest or same_branch_patch)
-        and session.last_head_sha != scope.head_sha
         and (
             session.merge_base == scope.merge_base
             or _is_ancestor(repo_root, session.merge_base, scope.merge_base)
         )
+        and session.last_head_sha
         and git_ok(repo_root, ["git", "cat-file", "-e", f"{session.last_head_sha}^{{commit}}"])
     )
 

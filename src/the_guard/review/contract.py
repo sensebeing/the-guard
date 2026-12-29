@@ -120,6 +120,28 @@ class ReviewScope:
 
 
 @dataclass(frozen=True)
+class SnapshotPreflight:
+    """Immutable snapshot-bound scope, contract, and deterministic check result."""
+
+    scope: ReviewScope
+    config: Any
+    policy: Any
+    main_branch: str
+    static_findings: tuple[Any, ...]
+
+    def verified_for(self, scope: ReviewScope, config: Any) -> bool:
+        """Return True only when this preflight passed cleanly for the exact snapshot scope and config."""
+        return (
+            not self.static_findings
+            and self.scope.head_sha == scope.head_sha
+            and self.scope.merge_base == scope.merge_base
+            and self.scope.patch_digest == scope.patch_digest
+            and self.scope.changed_files == scope.changed_files
+            and self.config == config
+        )
+
+
+@dataclass(frozen=True)
 class IncrementalReviewScope:
     base_head_sha: str
     target_head_sha: str
