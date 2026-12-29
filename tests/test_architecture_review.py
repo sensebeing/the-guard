@@ -28,6 +28,7 @@ from the_guard.review.engine import (
     _provider_review_plan,
     build_review_prompt,
     collect_review_scope,
+    evaluate_snapshot_preflight,
     resolve_provider_order,
     run_architecture_review,
 )
@@ -4253,7 +4254,37 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             digest_v1 = compute_review_contract_digest(
                 pol, cfg, repo_root=repo, revision=scope.head_sha, scope=scope
             )
-            prompt = build_review_prompt(repo, scope, config=cfg, policy=pol)
+            # 1) Direct API calls without a clean matching SnapshotPreflight retain full constraints.
+            unverified_prompt = build_review_prompt(repo, scope, config=cfg, policy=pol)
+            unverified_topo = unverified_prompt.split("## Declared topology\n", 1)[1].split("\n## ", 1)[0]
+            unverified_rendered, _ = json.JSONDecoder().raw_decode(
+                unverified_topo[unverified_topo.index("{"):]
+            )
+            self.assertIn("RETIRED_TABLE_RAW_DETAIL_MARKER", unverified_prompt)
+            self.assertIn("RAW_FORBIDDEN_REGEX_MARKER", unverified_prompt)
+            self.assertIn("services/b/lib.py", unverified_prompt)
+            self.assertIsInstance(unverified_rendered["retired_tables"], list)
+            self.assertIsInstance(unverified_rendered["forbidden_patterns"], list)
+            self.assertIsInstance(unverified_rendered["exclusive_sql_owners"], list)
+
+            direct_prompts: list[str] = []
+            direct_res = run_architecture_review(
+                repo,
+                force=True,
+                reviewer_fn=lambda p: (
+                    direct_prompts.append(p)
+                    or {"verdict": "GO", "summary": "ok", "blocking_findings": []}
+                ),
+            )
+            self.assertEqual(direct_res.verdict, "GO")
+            self.assertIn("RAW_FORBIDDEN_REGEX_MARKER", direct_prompts[0])
+            self.assertIn("services/b/lib.py", direct_prompts[0])
+            self.assertNotIn('"enforced_statically": true', direct_prompts[0])
+
+            # 2) Clean SnapshotPreflight bound to this exact snapshot folds static rules.
+            preflight = evaluate_snapshot_preflight(repo)
+            self.assertEqual(preflight.static_findings, ())
+            prompt = build_review_prompt(repo, scope, config=cfg, policy=pol, preflight=preflight)
             topo_section = prompt.split("## Declared topology\n", 1)[1].split("\n## ", 1)[0]
             rendered, _ = json.JSONDecoder().raw_decode(topo_section[topo_section.index("{"):])
 
@@ -4303,6 +4334,31 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
                 rendered["forbidden_imports"],
                 [{"scope_prefixes": ["services/a"], "imports": ["forbidden.pkg"]}],
             )
+            # run_architecture_review with verified preflight also folds static rules.
+            preflight_prompts: list[str] = []
+            run_architecture_review(
+                repo,
+                scope=preflight.scope,
+                config=preflight.config,
+                policy=preflight.policy,
+                preflight=preflight,
+                force=True,
+                reviewer_fn=lambda p: (
+                    preflight_prompts.append(p)
+                    or {"verdict": "GO", "summary": "ok", "blocking_findings": []}
+                ),
+            )
+            self.assertIn('"enforced_statically": true', preflight_prompts[0])
+            self.assertNotIn("RAW_FORBIDDEN_REGEX_MARKER", preflight_prompts[0])
+
+            # Failed preflight (non-empty static_findings) must NOT fold constraints.
+            failed_preflight = replace(preflight, static_findings=("static-violation",))
+            failed_prompt = build_review_prompt(
+                repo, scope, config=cfg, policy=pol, preflight=failed_preflight
+            )
+            self.assertIn("RAW_FORBIDDEN_REGEX_MARKER", failed_prompt)
+            self.assertNotIn('"enforced_statically": true', failed_prompt)
+
             # Empty rule arrays are kept as-is without adding summary noise.
             empty_projected = _project_topology_for_prompt(
                 {
@@ -4316,7 +4372,8 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
             self.assertEqual(empty_projected["forbidden_patterns"], [])
             self.assertEqual(empty_projected["exclusive_sql_owners"], [])
 
-            # Modifying a folded static rule still changes contract_digest AND keeps folding on config edits.
+            # Modifying a folded static rule invalidates stale preflight, changes contract_digest,
+            # and folds again once a fresh SnapshotPreflight passes on the new commit.
             updated_topology = json.loads(json.dumps(base_topology))
             updated_topology["forbidden_patterns"][0]["literal_or_regex"] = "RAW_FORBIDDEN_REGEX_V2"
             (repo / ".guard/config.json").write_text(
@@ -4330,6 +4387,31 @@ class ArchitectureReviewGateTests(ArchitectureReviewTestCase):
                 pol2, cfg2, repo_root=repo, revision=scope2.head_sha, scope=scope2
             )
             self.assertNotEqual(digest_v1, digest_v2)
-            prompt2 = build_review_prompt(repo, scope2, config=cfg2, policy=pol2)
+            stale_prompt = build_review_prompt(repo, scope2, config=cfg2, policy=pol2, preflight=preflight)
+            self.assertIn("RAW_FORBIDDEN_REGEX_V2", stale_prompt)
+            preflight2 = evaluate_snapshot_preflight(repo)
+            prompt2 = build_review_prompt(repo, scope2, config=cfg2, policy=pol2, preflight=preflight2)
             self.assertNotIn("RAW_FORBIDDEN_REGEX_V2", prompt2)
             self.assertIn("inspect its diff directly via the batch diff", prompt2)
+
+            # 3) CLI `guard review run` forwards its verified SnapshotPreflight to run_architecture_review.
+            with patch(
+                "the_guard.review.cli.run_architecture_review",
+                return_value=review_session.ReviewResult(
+                    verdict="GO",
+                    summary="cli ok",
+                    blocking_findings=(),
+                    provider="codex",
+                    patch_digest=scope2.patch_digest,
+                    head_sha=scope2.head_sha,
+                    merge_base=scope2.merge_base,
+                    mode="full",
+                ),
+            ) as cli_run, contextlib.redirect_stdout(io.StringIO()):
+                code = review_main(
+                    ["run", "--repo-root", str(repo), "--base", "origin/main"],
+                    _from_root_cli=True,
+                )
+            self.assertEqual(code, 0)
+            forwarded_preflight = cli_run.call_args.kwargs["preflight"]
+            self.assertTrue(forwarded_preflight.verified_for(scope2, cfg2))

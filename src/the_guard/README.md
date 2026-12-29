@@ -187,10 +187,13 @@ to inspect `.guard/config.json` via its batch diff instead of dumping the full f
 modules retain full declarations (including `role` and `boundary_docs`), one-hop
 upstream/downstream neighbours retain `path`, `layer`, `dependencies`, `retired`, and `role`, and
 unrelated modules keep structural fields (`path`, `layer`, `dependencies`, `retired`) while
-directing reviewers not to dump full `.guard/config.json` or `ARCHITECTURE.md`; non-empty
-preflight-enforced static rule arrays (`retired_tables`, `forbidden_patterns`, `exclusive_sql_owners`)
-are folded into compact statically-enforced summaries in rendered prompts without altering
-scoped receipt digests (`_scoped_config_payload`). Root instructions, root `ARCHITECTURE.md` and touched module
+directing reviewers not to dump full `.guard/config.json` or `ARCHITECTURE.md`; when prompt
+construction receives a clean `SnapshotPreflight` bound to the same snapshot, scope, and config
+(as passed by the CLI review path), non-empty preflight-enforced static rule arrays
+(`retired_tables`, `forbidden_patterns`, `exclusive_sql_owners`) are folded into compact
+statically-enforced summaries in rendered prompts without altering scoped receipt digests
+(`_scoped_config_payload`), whereas direct Python API calls without a matching clean preflight
+retain the complete constraint entries. Root instructions, root `ARCHITECTURE.md` and touched module
 `AGENTS.md` / `CLAUDE.md` have priority with a 60,000 UTF-8 byte per-file limit. Other reference
 documents have a 24,000 UTF-8 byte limit. The document section has a 180,000 UTF-8 byte budget.
 Oversized documents use a heading index with `<start>-<end>` line ranges and bounded `sed -n` /

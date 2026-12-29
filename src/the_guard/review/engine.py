@@ -17,7 +17,7 @@ from ..config import GuardConfig, load_config
 from ..git_helpers import clean_git_env, git_ok
 from ..policy import Policy, load_policy
 from ..topology import check_contract_drift, run_topology_guard
-from .contract import ReviewOutput, ReviewScope, validate_review_output
+from .contract import ReviewOutput, ReviewScope, SnapshotPreflight, validate_review_output
 from .documents import (
     changed_task_blueprints,
     effective_task_blueprint_paths,
@@ -83,17 +83,6 @@ from .session import (
     is_valid_codex_home_key,
     record_reviewability_invalidation,
 )
-
-
-@dataclass(frozen=True)
-class SnapshotPreflight:
-    """Immutable snapshot-bound scope, contract, and deterministic check result."""
-
-    scope: ReviewScope
-    config: GuardConfig
-    policy: Policy
-    main_branch: str
-    static_findings: tuple[Any, ...]
 
 
 @dataclass(frozen=True)
@@ -560,6 +549,7 @@ def _prepare_review_execution(
     read_only_providers: bool,
     need_snapshot_context: bool,
     resolve_providers: bool,
+    preflight: SnapshotPreflight | None = None,
 ) -> _PreparedReview:
     eff_note = _sanitize_reviewer_note(reviewer_note)
     snapshot_bound = scope is not None
@@ -747,6 +737,7 @@ def _prepare_review_execution(
                 else anchor_session.last_head_sha if anchor_session else ""
             ),
             task_blueprint_anchors=anchor_session.task_blueprint_anchors if anchor_session else None,
+            preflight=preflight,
         )
 
     inc_prompt = None
@@ -890,6 +881,7 @@ def _plan_from_preflight(
         read_only_providers=True,
         need_snapshot_context=False,
         resolve_providers=True,
+        preflight=preflight,
     )
     return prepared.plan
 
@@ -972,6 +964,7 @@ def run_architecture_review(
     env: dict[str, str] | None = None,
     reviewer_fn: Callable[[str], dict[str, Any]] | None = None,
     _sleep_fn: Callable[[float], None] = time.sleep,
+    preflight: SnapshotPreflight | None = None,
 ) -> ReviewResult:
     """Run independent architecture review; `reviewer_fn` is a Python-only unit-test seam."""
     eff_env = clean_git_env(os.environ if env is None else env)
@@ -991,6 +984,7 @@ def run_architecture_review(
         read_only_providers=False,
         need_snapshot_context=True,
         resolve_providers=(reviewer_fn is None),
+        preflight=preflight,
     )
     scope = prepared.scope
 
@@ -1067,6 +1061,7 @@ def run_architecture_review(
                 reviewer_note=eff_note,
                 policy=policy,
                 config=contract_config,
+                preflight=preflight,
             )
         return full_prompt_cache
 

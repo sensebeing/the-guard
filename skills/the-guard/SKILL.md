@@ -37,10 +37,12 @@ digests and full prompts. A same-patch rebase with updated touched-module bounda
 policy rule details, or drifted/updated task blueprints — as well as same-`HEAD` contract
 refreshes — can resume with the inspectable delta (failing closed to a full review on
 >8,000-char rule diffs, budget overflow, missing inspectable delta, or branch-authored rule edits)
-and requires a fresh receipt. In rendered LLM prompts, non-empty preflight-enforced static rule
+and requires a fresh receipt. When prompt construction receives a clean snapshot-bound
+`SnapshotPreflight` (as on the `guard review` CLI path), non-empty preflight-enforced static rule
 arrays (`retired_tables`, `forbidden_patterns`, `exclusive_sql_owners`) are folded into compact
-statically-enforced summaries while keeping `modules` projections and `v3` scoped receipt digests
-unchanged. Incremental prompts enforce high-signal blocking, anti-escalation, and prior-`GO`
+statically-enforced summaries in rendered LLM prompts while keeping `modules` projections and `v3`
+scoped receipt digests unchanged (direct Python API calls without a matching clean preflight
+retain the complete rule entries). Incremental prompts enforce high-signal blocking, anti-escalation, and prior-`GO`
 anti-reopen guardrails. Full prompts prioritize owner documents within a 180,000 UTF-8 byte
 budget and use heading indexes with committed read commands for oversized documents. Findings
 use manifest rule IDs, and a `NO-GO` verdict requires a concrete blocking finding.

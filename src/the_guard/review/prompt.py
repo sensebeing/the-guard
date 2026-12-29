@@ -26,6 +26,7 @@ from .contract import (
     MAX_REVIEWER_NOTE_CHARS,
     IncrementalReviewScope,
     ReviewScope,
+    SnapshotPreflight,
 )
 from .repository import (
     _classify_file_tier,
@@ -823,6 +824,7 @@ class _ReviewSnapshotContext:
     task_blueprint_anchors: dict[str, tuple[str, ...]]
     topology_projected: bool = False
     pointer_boundary_docs: tuple[str, ...] = ()
+    static_preflight_verified: bool = False
 
     @cached_property
     def sections(self) -> list[str]:
@@ -853,9 +855,14 @@ class _ReviewSnapshotContext:
                 "\nNote: .guard/config.json changed in this branch; inspect its diff directly "
                 "via the batch diff rather than dumping the entire file."
             )
+        topology_for_prompt = (
+            _project_topology_for_prompt(self.topology)
+            if self.static_preflight_verified
+            else self.topology
+        )
         sections = [
             f"Project: {self.project_title}", topology_heading,
-            _render_declared_topology(_project_topology_for_prompt(self.topology)),
+            _render_declared_topology(topology_for_prompt),
             *budget.render(),
         ]
         if self.pointer_boundary_docs:
@@ -959,6 +966,7 @@ def _snapshot_context(
     initial_reviewed_sha: str = "",
     prior_reviewed_sha: str = "",
     task_blueprint_anchors: Mapping[str, str | tuple[str, ...]] | None = None,
+    preflight: SnapshotPreflight | None = None,
 ) -> _ReviewSnapshotContext:
     config = config or load_config(repo_root, revision=scope.head_sha)
     declared_modules = {m["path"]: m for m in config.topology.get("modules", [])}
@@ -1127,6 +1135,10 @@ def _snapshot_context(
         tuple(full_document_paths), selection, pinned_anchors, anchors,
         topology_projected=topology_projected,
         pointer_boundary_docs=pointer_boundary_docs,
+        static_preflight_verified=(
+            isinstance(preflight, SnapshotPreflight)
+            and preflight.verified_for(scope, config)
+        ),
     )
 
 
@@ -1212,6 +1224,7 @@ def build_review_prompt(
     reviewer_note: str = "",
     policy: Policy | None = None,
     config: GuardConfig | None = None,
+    preflight: SnapshotPreflight | None = None,
 ) -> str:
     config = config or load_config(repo_root, revision=scope.head_sha)
     policy = policy or load_policy(repo_root, revision=scope.head_sha, config=config)
@@ -1227,6 +1240,7 @@ def build_review_prompt(
             initial_reviewed_sha=prior_session.initial_head_sha if prior_session else "",
             prior_reviewed_sha=prior_reviewed_sha,
             task_blueprint_anchors=prior_session.task_blueprint_anchors if prior_session else None,
+            preflight=preflight,
         )
     allowed_rule_ids = tuple(rule.id for rule in policy.rules)
     boundary_rule, ownership_rule = _boundary_rules(config.rule_id_prefix, allowed_rule_ids)

@@ -425,6 +425,7 @@ def _run_review(args: argparse.Namespace, root: Path) -> int:
                 reprobe=args.reprobe,
                 force=args.force,
                 reviewer_note=args.note,
+                preflight=preflight,
             )
         gh_receipt = None
         if args.github_pr:
